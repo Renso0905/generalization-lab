@@ -4,53 +4,53 @@
     {
       "id": "flyweight",
       "name": "Flyweight (1-Shot)",
-      "description": "Extreme low-data regime: at most 1 training example per concept.",
+      "description": "Pass the full mastery exam using at most 1 training example per concept.",
       "max_k_shots": 1,
       "gates": {
-        "min_tier1": 0.45,
-        "min_tier2": 0.55,
-        "min_tier3": 0.4,
-        "min_focus": 0.15,
-        "max_gap": 0.45
+        "min_tier1": 0.65,
+        "min_tier2": 0.65,
+        "min_tier3": 0.65,
+        "min_focus": 0.2,
+        "max_gap": 0.3
       }
     },
     {
       "id": "lightweight",
       "name": "Lightweight (2-Shot)",
-      "description": "Minimal few-shot regime: at most 2 training examples per concept.",
+      "description": "Pass the full mastery exam using at most 2 training examples per concept.",
       "max_k_shots": 2,
       "gates": {
-        "min_tier1": 0.55,
-        "min_tier2": 0.6,
-        "min_tier3": 0.5,
+        "min_tier1": 0.65,
+        "min_tier2": 0.65,
+        "min_tier3": 0.65,
         "min_focus": 0.2,
-        "max_gap": 0.4
+        "max_gap": 0.3
       }
     },
     {
       "id": "middleweight",
       "name": "Middleweight (5-Shot)",
-      "description": "Compact generalization league: at most 5 training examples per concept.",
+      "description": "Pass the full mastery exam using at most 5 training examples per concept.",
       "max_k_shots": 5,
       "gates": {
         "min_tier1": 0.65,
         "min_tier2": 0.65,
-        "min_tier3": 0.6,
-        "min_focus": 0.25,
+        "min_tier3": 0.65,
+        "min_focus": 0.2,
         "max_gap": 0.3
       }
     },
     {
       "id": "heavyweight",
       "name": "Heavyweight (10-Shot)",
-      "description": "Full V1 data ceiling: at most 10 training examples per concept with tight anti-cheating gates.",
+      "description": "Pass the full mastery exam using at most 10 training examples per concept.",
       "max_k_shots": 10,
       "gates": {
-        "min_tier1": 0.75,
-        "min_tier2": 0.75,
-        "min_tier3": 0.7,
-        "min_focus": 0.3,
-        "max_gap": 0.2
+        "min_tier1": 0.65,
+        "min_tier2": 0.65,
+        "min_tier3": 0.65,
+        "min_focus": 0.2,
+        "max_gap": 0.3
       }
     }
   ]

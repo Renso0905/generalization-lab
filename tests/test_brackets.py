@@ -52,11 +52,13 @@ def _make_report(
     )
 
 
-def test_default_brackets_json_loads_and_sorts_by_k_shots() -> None:
+def test_default_brackets_json_loads_with_consistent_mastery_bar() -> None:
     root_cfg = Path(__file__).resolve().parent.parent / "brackets.json"
     brackets = load_brackets(root_cfg)
     assert [b.id for b in brackets] == ["flyweight", "lightweight", "middleweight", "heavyweight"]
     assert [b.max_k_shots for b in brackets] == [1, 2, 5, 10]
+    # Every weight class uses the same graduation gates so lighter brackets are strictly harder
+    assert len({b.gates for b in brackets}) == 1
 
 
 def test_parse_brackets_rejects_invalid_thresholds_and_duplicates() -> None:
@@ -104,9 +106,9 @@ def test_bracket_pass_fail_gates_and_winner_selection() -> None:
         method_name="aug_wd",
         k_shots=2,
         clean=0.85,
-        tier1=0.65,
+        tier1=0.66,
         tier2=0.70,
-        tier3=0.60,
+        tier3=0.66,
         focus=0.05,
     )
 

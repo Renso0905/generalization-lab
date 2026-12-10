@@ -93,34 +93,42 @@ class BracketStandings:
         }
 
 
+DEFAULT_GATES = BracketGates(
+    min_tier1=0.65,
+    min_tier2=0.65,
+    min_tier3=0.65,
+    min_focus=0.20,
+    max_gap=0.30,
+)
+
 DEFAULT_BRACKETS: tuple[BracketSpec, ...] = (
     BracketSpec(
         id="flyweight",
         name="Flyweight (1-Shot)",
-        description="Extreme low-data regime: at most 1 training example per concept.",
+        description="Pass the full mastery exam using at most 1 training example per concept.",
         max_k_shots=1,
-        gates=BracketGates(min_tier1=0.45, min_tier2=0.55, min_tier3=0.40, min_focus=0.15, max_gap=0.45),
+        gates=DEFAULT_GATES,
     ),
     BracketSpec(
         id="lightweight",
         name="Lightweight (2-Shot)",
-        description="Minimal few-shot regime: at most 2 training examples per concept.",
+        description="Pass the full mastery exam using at most 2 training examples per concept.",
         max_k_shots=2,
-        gates=BracketGates(min_tier1=0.55, min_tier2=0.60, min_tier3=0.50, min_focus=0.20, max_gap=0.40),
+        gates=DEFAULT_GATES,
     ),
     BracketSpec(
         id="middleweight",
         name="Middleweight (5-Shot)",
-        description="Compact generalization league: at most 5 training examples per concept.",
+        description="Pass the full mastery exam using at most 5 training examples per concept.",
         max_k_shots=5,
-        gates=BracketGates(min_tier1=0.65, min_tier2=0.65, min_tier3=0.60, min_focus=0.25, max_gap=0.30),
+        gates=DEFAULT_GATES,
     ),
     BracketSpec(
         id="heavyweight",
         name="Heavyweight (10-Shot)",
-        description="Full V1 data ceiling: at most 10 training examples per concept with tight anti-cheating gates.",
+        description="Pass the full mastery exam using at most 10 training examples per concept.",
         max_k_shots=10,
-        gates=BracketGates(min_tier1=0.75, min_tier2=0.75, min_tier3=0.70, min_focus=0.30, max_gap=0.20),
+        gates=DEFAULT_GATES,
     ),
 )
 
