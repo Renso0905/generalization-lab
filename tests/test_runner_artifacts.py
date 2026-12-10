@@ -31,6 +31,9 @@ def test_runner_emits_summary_index_and_heatmap_pngs(tmp_path: Path) -> None:
     summary = json.loads(summary_path.read_text(encoding="utf-8"))
     assert summary["run_id"] == "smoke-run"
     assert len(summary["contenders"]) == 4  # 2 contenders x 2 k-shot levels
+    assert isinstance(summary["brackets"], list)
+    assert len(summary["brackets"]) >= 2
+    assert summary["brackets"][0]["bracket"]["id"] == "flyweight"
 
     # Highest k-shot slice must have generated PNG cheating strips
     k2_rows = [c for c in summary["contenders"] if c["k_shots"] == 2]

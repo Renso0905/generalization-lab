@@ -473,6 +473,68 @@ body {
   font-size: 13px;
 }
 
+.bracket-block {
+  padding: 22px 0 12px;
+  border-bottom: 1px solid var(--border-rule);
+}
+
+.bracket-header {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 12px 24px;
+}
+
+.bracket-title {
+  margin-top: 4px;
+}
+
+.bracket-verdict {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 6px;
+}
+
+.gate-thresholds {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 18px;
+  margin: 0 0 14px;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--ink-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.gate-pill-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.gate-chip {
+  display: inline-block;
+  padding: 2px 6px;
+  border-radius: var(--radius-crisp);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  background-color: var(--bg-inset);
+  border: 1px solid var(--border-rule);
+}
+
+.gate-chip.pass {
+  color: var(--accent-primary);
+  border-color: var(--accent-primary);
+}
+
+.gate-chip.fail {
+  color: var(--accent-danger);
+  border-color: var(--accent-danger);
+}
+
 @media (max-width: 720px) {
   .hero-summary {
     grid-template-columns: 1fr;

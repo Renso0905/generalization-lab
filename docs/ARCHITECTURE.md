@@ -37,14 +37,17 @@ Domain logic is strictly separated from UI rendering:
    - Computes Grad-CAM (with Input x Gradient fallback) and exact **Focus Score**:
      `sum(attribution * target_mask) / (sum(attribution) + eps)`.
    - Generates side-by-side PNG inspection strips (original stimulus, ground-truth target/lock mask overlay, model heatmap overlay) and writes a structured `run_summary.json` + `runs/index.json` manifest consumed by the web dashboard.
+7. **Training Brackets & Pass/Fail Gates (`engine/brackets.py`, `brackets.json`):**
+   - Loads user-editable training-shot brackets from `brackets.json` (or `--brackets-config`), enforces eligibility caps (`max_k_shots`, plus optional `max_params` and `max_epochs`), scores all 5 pass/fail gates with exact margins, ranks eligible contenders per bracket, and persists bracket standings inside `run_summary.json`.
 
 ## Interactive Dashboard (`src/`)
 
 - Reads `public/runs/index.json` and individual `run_summary.json` bundles (including an embedded fallback sample report so the UI builds, tests, and renders cleanly before the first local run).
-- Three core workspaces:
+- Four core workspaces:
   1. **Scoreboard & Tier Gaps:** Side-by-side comparison of Clean, Tier 1, Tier 2, Tier 3 accuracies, Generalization Gap, Trap Capture Rate, and mean Focus Score.
-  2. **Cheating Heatmap Inspector:** Filterable gallery of original stimuli, exact target/lock masks, and Grad-CAM heatmaps sorted by lowest Focus Score ("Worst Shortcut Cheats") or trap failures.
-  3. **Efficiency Lab:** Information Efficiency curves (`k = 1, 2, 5, 10` shots) and Processing Efficiency comparison (parameters, training time, inference latency).
+  2. **Training Brackets:** Division-by-division weight-class standings showing each bracket's `k`-shot cap, required thresholds, winner/unclaimed verdict, and per-gate PASS/FAIL margins.
+  3. **Cheating Heatmap Inspector:** Filterable gallery of original stimuli, exact target/lock masks, and Grad-CAM heatmaps sorted by lowest Focus Score ("Worst Shortcut Cheats") or trap failures.
+  4. **Efficiency Lab:** Information Efficiency curves (`k = 1, 2, 5, 10` shots) and Processing Efficiency comparison (parameters, training time, inference latency).
 
 ## Extension Hook for Phase 2 ("The Researcher")
 

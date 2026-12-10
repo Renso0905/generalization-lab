@@ -44,6 +44,7 @@ Every model/method is evaluated side-by-side on:
 2. **Cheating Heatmaps + Focus Score:** Grad-CAM (and gradient saliency fallback) heatmaps plus an automatic **Focus Score** measuring the percentage of positive attribution landing inside the exact ground-truth object/lock mask vs. the background/door.
 3. **Information Efficiency:** Performance across few-shot training budgets `k in {1, 2, 5, 10}` examples per concept.
 4. **Processing Efficiency:** Trainable parameter count, training steps, wall-clock training time, and median inference latency (ms/sample).
+5. **Training Weight-Class Brackets (`brackets.json`):** Config-driven divisions capped by training examples per concept (`Flyweight k<=1`, `Lightweight k<=2`, `Middleweight k<=5`, `Heavyweight k<=10`, editable via `brackets.json` or `--brackets-config`), each enforcing explicit pass/fail generalization gates (`min_tier1`, `min_tier2`, `min_tier3`, `min_focus`, `max_gap`) so models compete fairly within their data budget and can only claim a bracket title by clearing all gates.
 
 ## 4. Curated Real/Clipart Asset Support
 

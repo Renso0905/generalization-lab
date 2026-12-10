@@ -1,12 +1,13 @@
 import { useEffect, useState } from 'react';
 
+import { BracketsView } from './components/BracketsView';
 import { EfficiencyView } from './components/EfficiencyView';
 import { HeatmapInspector } from './components/HeatmapInspector';
 import { ScoreboardView } from './components/ScoreboardView';
 import { SAMPLE_RUN_SUMMARY } from './lib/sampleRun';
 import type { RunIndex, RunIndexEntry, RunSummary } from './lib/types';
 
-type ActiveTab = 'scoreboard' | 'heatmaps' | 'efficiency';
+type ActiveTab = 'scoreboard' | 'brackets' | 'heatmaps' | 'efficiency';
 
 export function App() {
   const [runs, setRuns] = useState<RunIndexEntry[]>([]);
@@ -99,6 +100,15 @@ export function App() {
         <button
           type="button"
           role="tab"
+          aria-selected={tab === 'brackets'}
+          className="tab-btn"
+          onClick={() => setTab('brackets')}
+        >
+          Training Brackets
+        </button>
+        <button
+          type="button"
+          role="tab"
           aria-selected={tab === 'heatmaps'}
           className="tab-btn"
           onClick={() => setTab('heatmaps')}
@@ -138,6 +148,7 @@ export function App() {
         {tab === 'scoreboard' && (
           <ScoreboardView run={runData} selectedK={selectedK} onSelectK={setSelectedK} />
         )}
+        {tab === 'brackets' && <BracketsView run={runData} />}
         {tab === 'heatmaps' && <HeatmapInspector run={runData} />}
         {tab === 'efficiency' && <EfficiencyView run={runData} />}
       </main>

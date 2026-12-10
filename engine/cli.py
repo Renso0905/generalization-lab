@@ -20,6 +20,9 @@ def main(argv: list[str] | None = None) -> int:
 
     run_p = sub.add_parser("run", help="Run a multi-model benchmark sweep and emit dashboard artifacts.")
     run_p.add_argument("--assets-dir", default=None, help="Local curated assets folder (defaults to demo cutouts).")
+    run_p.add_argument(
+        "--brackets-config", default=None, help="Path to brackets.json (defaults to repo brackets.json)."
+    )
     run_p.add_argument("--output-dir", default="public/runs", help="Directory where JSON + PNG artifacts are written.")
     run_p.add_argument("--run-id", default=None, help="Optional fixed run ID (e.g., baseline-v1).")
     run_p.add_argument("--k-shots", default="1,2,5,10", help="Comma-separated few-shot counts per concept.")
@@ -59,6 +62,7 @@ def main(argv: list[str] | None = None) -> int:
             seed=args.seed,
             device=args.device,
             assets_dir=args.assets_dir,
+            brackets_config=args.brackets_config,
             output_dir=args.output_dir,
             eval_episodes_per_split=args.eval_episodes,
             epochs=args.epochs,
@@ -84,6 +88,21 @@ def main(argv: list[str] | None = None) -> int:
                 f"{row['mean_focus_score'] * 100:6.1f}% "
                 f"{row['parameter_count']:>9,}"
             )
+
+        brackets = payload.get("brackets")
+        if isinstance(brackets, list) and brackets:
+            print("\nTraining Brackets (Weight Classes):")
+            print(f"{'Bracket':<24} {'Cap':>6} {'Winner / Status':<38} {'Passed':>8}")
+            print("-" * 82)
+            for b in brackets:
+                spec = b["bracket"]
+                winner = b["winner_contender_id"] or "UNCLAIMED (0 passed all gates)"
+                print(
+                    f"{spec['name']:<24} "
+                    f"k<={spec['max_k_shots']:<3} "
+                    f"{winner:<38} "
+                    f"{b['passed_count']}/{b['eligible_count']:>6}"
+                )
         return 0
 
     return 1

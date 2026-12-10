@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from engine.assets import load_asset_library
+from engine.brackets import evaluate_run_brackets, load_brackets
 from engine.config import LabConfig
 from engine.eval.metrics import ContenderReport, evaluate_contender
 from engine.methods.trainer import train_model
@@ -82,6 +83,9 @@ def run_benchmark_suite(
             )
             reports.append(report)
 
+    brackets = load_brackets(config.brackets_config)
+    bracket_standings = evaluate_run_brackets(reports, brackets=brackets)
+
     payload: dict[str, object] = {
         "run_id": resolved_run_id,
         "created_at": datetime.now(timezone.utc).isoformat(),
@@ -92,6 +96,7 @@ def run_benchmark_suite(
         "k_shots": list(config.k_shots),
         "epochs": config.epochs,
         "contenders": [r.to_dict() for r in reports],
+        "brackets": [s.to_dict() for s in bracket_standings],
     }
 
     summary_path = run_dir / "run_summary.json"
