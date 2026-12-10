@@ -1,0 +1,44 @@
+"""Verify all 5 tasks and Clean / Tier 1 / Tier 2 / Tier 3 suite contracts."""
+
+from engine.assets import build_demo_library
+from engine.concepts import train_concept_ids_for_task
+from engine.suites import build_evaluation_suites, build_training_bundle
+
+
+def test_training_bundle_respects_k_shots_and_disjoint_concepts() -> None:
+    lib = build_demo_library()
+    bundle = build_training_bundle(lib, k_shots=2, image_size=96, sequence_len=4, seed=42)
+
+    assert len(bundle.tact) == 8
+    assert len(bundle.listener) == 8
+    assert len(bundle.mand) == 8
+    assert len(bundle.tracking) == 8
+    assert len(bundle.matching) == 8
+
+    assert set(e.concept_id for e in bundle.tact) == set(train_concept_ids_for_task("tact"))
+    assert set(e.query_concept_id for e in bundle.listener) == set(train_concept_ids_for_task("listener"))
+    assert set(e.concept_id for e in bundle.mand) == set(train_concept_ids_for_task("mand"))
+    assert set(e.concept_id for e in bundle.tracking) == set(train_concept_ids_for_task("tracking"))
+    assert set(e.sample_concept_id for e in bundle.matching) == set(train_concept_ids_for_task("matching"))
+
+
+def test_tier3_cross_task_transfer_uses_cross_domain_stimuli() -> None:
+    lib = build_demo_library()
+    suites = build_evaluation_suites(lib, episodes_per_split=8, image_size=96, sequence_len=4, seed=99)
+
+    tact_set = set(train_concept_ids_for_task("tact"))
+    listener_set = set(train_concept_ids_for_task("listener"))
+    mand_set = set(train_concept_ids_for_task("mand"))
+    track_set = set(train_concept_ids_for_task("tracking"))
+
+    # Tact -> Matching uses everyday objects in Matching
+    assert {e.sample_concept_id for e in suites.tier3_tact_to_matching}.issubset(tact_set)
+    # Tact -> Listener uses everyday objects in Listener
+    assert {e.query_concept_id for e in suites.tier3_tact_to_listener}.issubset(tact_set)
+    # Listener -> Tact uses animals in Tact
+    assert {e.concept_id for e in suites.tier3_listener_to_tact}.issubset(listener_set)
+    # Any -> Tracking never uses basic shapes trained in Tracking
+    assert {e.concept_id for e in suites.tier3_any_to_tracking}.isdisjoint(track_set)
+    # Cross -> Mand never uses padlocks trained in Mand, yet maps to valid key indices 0..3
+    assert {e.concept_id for e in suites.tier3_cross_to_mand}.isdisjoint(mand_set)
+    assert all(0 <= e.key_index < 4 for e in suites.tier3_cross_to_mand)

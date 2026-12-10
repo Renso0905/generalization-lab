@@ -1,0 +1,24 @@
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+*.egg-info/
+
+# Node / Web
+node_modules/
+dist/
+_ui-audit/
+
+# Generated experiment artifacts (keep demo index/sample if desired)
+public/runs/local-*
+
+# Local environment / secrets
+.env
+.env.*
+!.env.example
+
+# OS
+.DS_Store
+Thumbs.db

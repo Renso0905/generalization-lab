@@ -1,0 +1,9 @@
+# The human owner reviews everything; quality-control files are listed explicitly.
+* @Renso0905
+/.github/ @Renso0905
+/.agents/ @Renso0905
+/.claude/ @Renso0905
+/AGENTS.md @Renso0905
+/CLAUDE.md @Renso0905
+/factory.config.json @Renso0905
+/design.config.json @Renso0905
