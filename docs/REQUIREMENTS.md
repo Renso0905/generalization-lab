@@ -6,8 +6,9 @@ Build a lightweight, laptop-runnable PyTorch testing lab to compare model archit
 
 ## Phase Split
 
-- **Phase 1 — The Lab (V1, current scope):** Calibrated generalization benchmark, 5 disjoint VB-MAPP-inspired tasks, 3 generalization tiers, exact-mask Focus Score + Grad-CAM cheating heatmaps, plug-in baselines/methods/unified prototype architecture, and interactive comparison dashboard.
-- **Phase 2 — The Researcher (V2, deferred):** Hypernetwork / meta-model builder that synthesizes constraint-conditioned target models and competes inside the calibrated Phase 1 Lab.
+- **Phase 1 — The Lab (Level 1, frozen):** Calibrated generalization benchmark, 7 disjoint VB-MAPP + PEAK-E tasks, 3 generalization tiers, exact-mask Focus Score + HiResCAM cheating heatmaps, plug-in baselines/methods/unified prototype architecture, and interactive comparison dashboard.
+- **Phase 2 — The Researcher (active next):** Automated model builder / hypernetwork that synthesizes or discovers constraint-conditioned `LabModel` candidates and competes inside the frozen Level 1 Lab.
+- **Held-Out Curriculum Expansion (Levels 2–3):** Future VB-MAPP L2–3 + PEAK-G / PEAK-T relational benchmarks documented in [docs/ROADMAP.md](ROADMAP.md) and intentionally kept unimplemented until Phase 2 beats Level 1.
 
 ## 1. The 5 Core Tasks (Strictly Disjoint Training Stimuli)
 

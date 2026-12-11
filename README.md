@@ -2,7 +2,7 @@
 
 Lightweight, laptop-runnable PyTorch testing lab to compare model architectures and learning methods on **generalization**, **cross-task transfer**, **information efficiency**, and **processing efficiency**, while visually exposing shortcut cheating (**stimulus overselectivity**).
 
-See [docs/REQUIREMENTS.md](docs/REQUIREMENTS.md) and [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+See [docs/REQUIREMENTS.md](docs/REQUIREMENTS.md), [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), and [docs/ROADMAP.md](docs/ROADMAP.md).
 
 ## Quickstart
 
