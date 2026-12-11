@@ -116,5 +116,9 @@ class LabModel(nn.Module, ABC):
         """Optional post-training calibration of Tier 2 'I don't know' boundaries on train data."""
         _ = (train_bundle, device)
 
+    def parameter_groups(self, base_lr: float, weight_decay: float) -> list[dict[str, object]]:
+        """Optional optimizer parameter groups (lets models tune scalar gate/temperature LRs cleanly)."""
+        return [{"params": list(self.parameters()), "lr": base_lr, "weight_decay": weight_decay}]
+
     def parameter_count(self) -> int:
         return sum(p.numel() for p in self.parameters() if p.requires_grad)

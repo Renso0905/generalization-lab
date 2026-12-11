@@ -14,10 +14,18 @@ import torch
 import torch.nn.functional as F
 
 from engine.concepts import ALL_CONCEPT_IDS, COLOR_TO_INDEX, CONCEPTS_BY_ID
+from engine.methods.mask_free import (
+    build_background_bank,
+    discover_group_foreground,
+    discover_tracking_foreground,
+    discover_via_bank_matching,
+    recompose_choices_mask_free,
+    recompose_mask_free,
+)
 from engine.models.base import LabModel
 from engine.suites import TaskTrainBundle
 
-METHOD_NAMES: tuple[str, ...] = ("standard_ce", "aug_wd", "supcon_focus")
+METHOD_NAMES: tuple[str, ...] = ("standard_ce", "aug_wd", "supcon_focus", "mask_free_episodic")
 
 
 @dataclass(frozen=True)
@@ -138,6 +146,18 @@ def train_model(
     """
     if method_name not in METHOD_NAMES:
         raise ValueError(f"Unknown method '{method_name}'. Available: {METHOD_NAMES}")
+
+    if method_name == "mask_free_episodic":
+        return _train_mask_free_episodic(
+            model=model,
+            train_bundle=train_bundle,
+            epochs=epochs,
+            learning_rate=learning_rate,
+            device=device,
+            seed=seed,
+            checkpoint_epochs=checkpoint_epochs,
+            on_checkpoint=on_checkpoint,
+        )
 
     torch.manual_seed(seed)
     dev = device if device is not None else torch.device("cpu")
@@ -449,6 +469,461 @@ def train_model(
     wall = time.perf_counter() - t0 - paused_eval_sec
     return TrainStats(
         method_name=method_name,
+        epochs=total_epochs,
+        total_steps=total_steps,
+        wall_time_sec=round(wall, 4),
+        final_loss=round(last_loss, 4),
+    )
+
+
+def _train_mask_free_episodic(
+    model: LabModel,
+    train_bundle: TaskTrainBundle,
+    epochs: int = 70,
+    learning_rate: float = 1e-3,
+    device: torch.device | None = None,
+    seed: int = 42,
+    checkpoint_epochs: tuple[int, ...] | None = None,
+    on_checkpoint: Callable[[int, TrainStats], None] | None = None,
+) -> TrainStats:
+    """Strictly mask-free training recipe: NEVER reads any target_mask/lock_mask/choice_masks.
+
+    Discovers foreground maps & background canvases purely from raw RGB motion and cross-shot
+    median consensus, then trains perceptual identity + LOPO episodic multi-hop attention.
+    """
+    torch.manual_seed(seed)
+    dev = device if device is not None else torch.device("cpu")
+    model.to(dev)
+    model.train()
+
+    optimizer = torch.optim.AdamW(
+        model.parameter_groups(base_lr=learning_rate * 2.5, weight_decay=1e-2),
+    )
+
+    # Stack ONLY raw RGB images and task labels (zero ground-truth masks accessed!)
+    tact_imgs = torch.stack([e.image for e in train_bundle.tact]).to(dev)
+    tact_cidx = torch.tensor([e.concept_index for e in train_bundle.tact], device=dev, dtype=torch.long)
+    tact_col = torch.tensor(
+        [_resolve_color_index(e.color_index, e.concept_index) for e in train_bundle.tact],
+        device=dev,
+        dtype=torch.long,
+    )
+
+    list_choices = torch.stack([e.choices for e in train_bundle.listener]).to(dev)
+    list_qidx = torch.tensor([e.query_concept_index for e in train_bundle.listener], device=dev, dtype=torch.long)
+    list_target = torch.tensor([e.target_index for e in train_bundle.listener], device=dev, dtype=torch.long)
+    list_col = torch.tensor(
+        [_resolve_color_index(e.target_color_index, e.query_concept_index) for e in train_bundle.listener],
+        device=dev,
+        dtype=torch.long,
+    )
+
+    mand_imgs = torch.stack([e.image for e in train_bundle.mand]).to(dev)
+    mand_kidx = torch.tensor([e.key_index for e in train_bundle.mand], device=dev, dtype=torch.long)
+    mand_cidx = torch.tensor([e.concept_index for e in train_bundle.mand], device=dev, dtype=torch.long)
+    mand_col = torch.tensor(
+        [_resolve_color_index(e.color_index, e.concept_index) for e in train_bundle.mand],
+        device=dev,
+        dtype=torch.long,
+    )
+
+    track_frames = torch.stack([e.frames for e in train_bundle.tracking]).to(dev)
+    track_centers = torch.stack([e.target_center for e in train_bundle.tracking]).to(dev)
+    track_cidx = torch.tensor([e.concept_index for e in train_bundle.tracking], device=dev, dtype=torch.long)
+    track_col = torch.tensor(
+        [_resolve_color_index(e.color_index, e.concept_index) for e in train_bundle.tracking],
+        device=dev,
+        dtype=torch.long,
+    )
+
+    match_samples = torch.stack([e.sample for e in train_bundle.matching]).to(dev)
+    match_choices = torch.stack([e.choices for e in train_bundle.matching]).to(dev)
+    match_target = torch.tensor([e.target_index for e in train_bundle.matching], device=dev, dtype=torch.long)
+    match_cidx = torch.tensor([e.sample_concept_index for e in train_bundle.matching], device=dev, dtype=torch.long)
+    match_col = torch.tensor(
+        [_resolve_color_index(e.sample_color_index, e.sample_concept_index) for e in train_bundle.matching],
+        device=dev,
+        dtype=torch.long,
+    )
+
+    mut_samples = torch.stack([e.sample for e in train_bundle.mutual]).to(dev)
+    mut_choices = torch.stack([e.choices for e in train_bundle.mutual]).to(dev)
+    mut_target = torch.tensor([e.target_index for e in train_bundle.mutual], device=dev, dtype=torch.long)
+    mut_scidx = torch.tensor([e.sample_concept_index for e in train_bundle.mutual], device=dev, dtype=torch.long)
+    mut_tcidx = torch.tensor([e.target_concept_index for e in train_bundle.mutual], device=dev, dtype=torch.long)
+    mut_scol = torch.tensor(
+        [_resolve_color_index(e.sample_color_index, e.sample_concept_index) for e in train_bundle.mutual],
+        device=dev,
+        dtype=torch.long,
+    )
+    mut_tcol = torch.tensor(
+        [_resolve_color_index(e.target_color_index, e.target_concept_index) for e in train_bundle.mutual],
+        device=dev,
+        dtype=torch.long,
+    )
+
+    comb_samples = torch.stack([e.sample for e in train_bundle.combinatorial]).to(dev)
+    comb_choices = torch.stack([e.choices for e in train_bundle.combinatorial]).to(dev)
+    comb_target = torch.tensor([e.target_index for e in train_bundle.combinatorial], device=dev, dtype=torch.long)
+    comb_scidx = torch.tensor(
+        [e.sample_concept_index for e in train_bundle.combinatorial], device=dev, dtype=torch.long
+    )
+    comb_tcidx = torch.tensor(
+        [e.target_concept_index for e in train_bundle.combinatorial], device=dev, dtype=torch.long
+    )
+    comb_scol = torch.tensor(
+        [_resolve_color_index(e.sample_color_index, e.sample_concept_index) for e in train_bundle.combinatorial],
+        device=dev,
+        dtype=torch.long,
+    )
+    comb_tcol = torch.tensor(
+        [_resolve_color_index(e.target_color_index, e.target_concept_index) for e in train_bundle.combinatorial],
+        device=dev,
+        dtype=torch.long,
+    )
+
+    t0 = time.perf_counter()
+
+    # Step 1: Strictly mask-free self-discovery of foreground maps & real background canvases
+    with torch.no_grad():
+        tr_fg, tr_valid, tr_bgs = discover_tracking_foreground(track_frames)
+        tact_fg, tact_valid, tact_bgs = discover_group_foreground(tact_imgs, tact_cidx)
+        mand_fg, mand_valid, mand_bgs = discover_group_foreground(mand_imgs, mand_cidx)
+        match_sfg, match_svalid, match_bgs = discover_group_foreground(match_samples, match_cidx)
+
+        raw_list_targets = list_choices[torch.arange(list_choices.size(0), device=dev), list_target]
+        _, _, list_bgs = discover_group_foreground(raw_list_targets, list_qidx)
+
+        raw_mut_targets = mut_choices[torch.arange(mut_choices.size(0), device=dev), mut_target]
+        mut_all_imgs = torch.cat([mut_samples, raw_mut_targets], dim=0)
+        mut_all_cids = torch.cat([mut_scidx, mut_tcidx], dim=0)
+        mut_all_fg, mut_all_valid, mut_bgs = discover_group_foreground(mut_all_imgs, mut_all_cids)
+        mut_sfg, mut_svalid = mut_all_fg[: mut_samples.size(0)], mut_all_valid[: mut_samples.size(0)]
+
+        raw_comb_targets = comb_choices[torch.arange(comb_choices.size(0), device=dev), comb_target]
+        comb_all_imgs = torch.cat([comb_samples, raw_comb_targets], dim=0)
+        comb_all_cids = torch.cat([comb_scidx, comb_tcidx], dim=0)
+        comb_all_fg, comb_all_valid, comb_bgs = discover_group_foreground(comb_all_imgs, comb_all_cids)
+        comb_sfg, comb_svalid = comb_all_fg[: comb_samples.size(0)], comb_all_valid[: comb_samples.size(0)]
+
+        # Build clean (object-free) scene bank FIRST from Tracking + Tact + Listener + Matching
+        clean_scene_discovery = build_background_bank(
+            list(tr_bgs) + tact_bgs + list_bgs + match_bgs, device=dev
+        )
+        scene_discovery = build_background_bank(
+            list(tr_bgs) + tact_bgs + list_bgs + match_bgs + mut_bgs + comb_bgs, device=dev
+        )
+        door_discovery = build_background_bank(mand_bgs, device=dev)
+        all_discovery = build_background_bank(
+            list(tr_bgs) + tact_bgs + mand_bgs + list_bgs + match_bgs + mut_bgs + comb_bgs, device=dev
+        )
+
+        # Fill any missing foreground maps (e.g. choice distractors or k=2 shots) via border bank-matching
+        def _merge_bank(
+            imgs: torch.Tensor,
+            fg: torch.Tensor,
+            valid: torch.Tensor,
+            bank_disc=scene_discovery,
+            prefer_bank: bool = False,
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            b_fg, b_valid = discover_via_bank_matching(imgs, bank_disc)
+            if prefer_bank:
+                merged_fg = torch.where(b_valid.view(-1, 1, 1), b_fg, fg)
+            else:
+                merged_fg = torch.where(valid.view(-1, 1, 1), fg, b_fg)
+            return merged_fg, valid | b_valid
+
+        tact_fg, tact_valid = _merge_bank(tact_imgs, tact_fg, tact_valid, scene_discovery)
+        mand_fg, mand_valid = _merge_bank(mand_imgs, mand_fg, mand_valid, door_discovery)
+        match_sfg, match_svalid = _merge_bank(match_samples, match_sfg, match_svalid, scene_discovery)
+        # Prefer clean (object-free) scene bank on centered glyph cards before falling back to group median!
+        mut_sfg, mut_svalid = _merge_bank(mut_samples, mut_sfg, mut_svalid, clean_scene_discovery, prefer_bank=True)
+        comb_sfg, comb_svalid = _merge_bank(
+            comb_samples, comb_sfg, comb_svalid, clean_scene_discovery, prefer_bank=True
+        )
+
+        def _bank_choices(choices: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+            b, n, c, h, w = choices.shape
+            c_fg, c_val = discover_via_bank_matching(choices.reshape(b * n, c, h, w), clean_scene_discovery)
+            if not bool(c_val.all()):
+                c_fg2, c_val2 = discover_via_bank_matching(choices.reshape(b * n, c, h, w), scene_discovery)
+                c_fg = torch.where(c_val.view(-1, 1, 1), c_fg, c_fg2)
+                c_val = c_val | c_val2
+            return c_fg.reshape(b, n, h, w), c_val.reshape(b, n)
+
+        list_cfg, list_cvalid = _bank_choices(list_choices)
+        match_cfg, match_cvalid = _bank_choices(match_choices)
+        mut_cfg, mut_cvalid = _bank_choices(mut_choices)
+        comb_cfg, comb_cvalid = _bank_choices(comb_choices)
+
+        scene_bg_bank = scene_discovery.bg_bank
+        door_bg_bank = door_discovery.bg_bank if door_discovery.bg_bank.size(0) > 0 else all_discovery.bg_bank
+
+    total_epochs = max(epochs, max(checkpoint_epochs)) if checkpoint_epochs else epochs
+    ckpt_set = set(checkpoint_epochs) if checkpoint_epochs else set()
+    n_batches = min(8, max(2, train_bundle.k_shots))
+    # Cosine anneal main backbone group; keep episodic routing scalar group active during post-warmup phase
+    n_groups = len(optimizer.param_groups)
+    total_opt_steps = max(total_epochs * n_batches, 1)
+
+    def _lr_lambda_main(step: int) -> float:
+        import math
+
+        progress = min(1.0, step / total_opt_steps)
+        return 0.15 + 0.85 * 0.5 * (1.0 + math.cos(math.pi * progress))
+
+    lambdas = [_lr_lambda_main] + [lambda _step: 1.0 for _ in range(n_groups - 1)]
+    scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda=lambdas)
+
+    # Pre-stack full episodic memory source pairs (raw RGB, updated once per epoch via mask-free recomposition)
+    ep_all_samples = torch.cat([mut_samples, comb_samples], dim=0)
+    ep_all_sfg = torch.cat([mut_sfg, comb_sfg], dim=0)
+    ep_all_sval = torch.cat([mut_svalid, comb_svalid], dim=0)
+    ep_all_choices = torch.cat([mut_choices, comb_choices], dim=0)
+    ep_all_cfg = torch.cat([mut_cfg, comb_cfg], dim=0)
+    ep_all_cval = torch.cat([mut_cvalid, comb_cvalid], dim=0)
+    ep_all_targets = torch.cat([mut_target, comb_target], dim=0)
+    ep_all_scids = torch.cat([mut_scidx, comb_scidx], dim=0)
+    ep_all_tcids = torch.cat([mut_tcidx, comb_tcidx], dim=0)
+    ep_all_scols = torch.cat([mut_scol, comb_scol], dim=0)
+    ep_all_tcols = torch.cat([mut_tcol, comb_tcol], dim=0)
+
+    def _split_chunks(n_items: int, chunks: int) -> list[torch.Tensor]:
+        perm = torch.randperm(n_items, device=dev)
+        return [c for c in torch.tensor_split(perm, chunks) if c.numel() > 0]
+
+    paused_eval_sec = 0.0
+    total_steps = 0
+    last_loss = 0.0
+
+    for epoch_idx in range(1, total_epochs + 1):
+        model.train()
+
+        # Disjoint mini-batch partitions so every training example is seen ONCE per epoch
+        tact_chunks = _split_chunks(tact_imgs.size(0), n_batches)
+        list_chunks = _split_chunks(list_choices.size(0), n_batches)
+        mand_chunks = _split_chunks(mand_imgs.size(0), n_batches)
+        track_chunks = _split_chunks(track_frames.size(0), n_batches)
+        match_chunks = _split_chunks(match_samples.size(0), n_batches)
+        ep_chunks = _split_chunks(ep_all_samples.size(0), n_batches)
+
+        # Build one mask-free recomposed episodic memory bank for this epoch (all training pairs, no shift jitter)
+        with torch.no_grad():
+            ep_mem_s, _, _ = recompose_mask_free(
+                ep_all_samples, ep_all_sfg, ep_all_sval, scene_bg_bank, swap_prob=0.80, allow_hflip=False, max_shift=0
+            )
+            ep_t_raw = ep_all_choices[torch.arange(ep_all_choices.size(0), device=dev), ep_all_targets]
+            ep_t_fg_raw = ep_all_cfg[torch.arange(ep_all_cfg.size(0), device=dev), ep_all_targets]
+            ep_t_val_raw = ep_all_cval[torch.arange(ep_all_cval.size(0), device=dev), ep_all_targets]
+            ep_mem_t, _, _ = recompose_mask_free(
+                ep_t_raw, ep_t_fg_raw, ep_t_val_raw, scene_bg_bank, swap_prob=0.80, allow_hflip=False, max_shift=0
+            )
+
+        for b_idx in range(n_batches):
+            optimizer.zero_grad()
+
+            ti = tact_chunks[b_idx % len(tact_chunks)]
+            li = list_chunks[b_idx % len(list_chunks)]
+            mi = mand_chunks[b_idx % len(mand_chunks)]
+            tri = track_chunks[b_idx % len(track_chunks)]
+            mai = match_chunks[b_idx % len(match_chunks)]
+            epi = ep_chunks[b_idx % len(ep_chunks)]
+
+            # 1. Tact
+            t_in, t_fg, t_val = recompose_mask_free(
+                tact_imgs[ti], tact_fg[ti], tact_valid[ti], scene_bg_bank, swap_prob=0.95, allow_hflip=True, max_shift=4
+            )
+            tact_out = model.forward_tact(t_in)
+            loss_tact = F.cross_entropy(tact_out.global_logits, tact_cidx[ti])
+
+            # 2. Listener
+            l_in, l_fg, l_val = recompose_choices_mask_free(
+                list_choices[li], list_cfg[li], list_cvalid[li], scene_bg_bank, swap_prob=0.95, allow_hflip=True
+            )
+            list_out = model.forward_listener(l_in, list_qidx[li])
+            loss_listener = F.cross_entropy(list_out.choice_logits, list_target[li])
+
+            # 3. Mand
+            m_in, m_fg, m_val = recompose_mask_free(
+                mand_imgs[mi], mand_fg[mi], mand_valid[mi], door_bg_bank, swap_prob=0.95, allow_hflip=False, max_shift=4
+            )
+            mand_out = model.forward_mand(m_in)
+            loss_mand = F.cross_entropy(mand_out.key_logits, mand_kidx[mi])
+
+            # 4. Tracking
+            track_out = model.forward_tracking(track_frames[tri])
+            loss_tracking = F.smooth_l1_loss(track_out.pred_center, track_centers[tri]) * 5.0
+
+            # 5. Matching
+            ms_in, ms_fg, ms_val = recompose_mask_free(
+                match_samples[mai],
+                match_sfg[mai],
+                match_svalid[mai],
+                scene_bg_bank,
+                swap_prob=0.95,
+                allow_hflip=True,
+                max_shift=4,
+            )
+            mc_in, _, _ = recompose_choices_mask_free(
+                match_choices[mai], match_cfg[mai], match_cvalid[mai], scene_bg_bank, swap_prob=0.95, allow_hflip=True
+            )
+            match_out = model.forward_matching(ms_in, mc_in)
+            loss_matching = F.cross_entropy(match_out.choice_logits, match_target[mai])
+
+            # 6 & 7. Mutual + Combinatorial mini-batch (no hflip so glyphs stay oriented!)
+            eps_in, eps_fg, eps_val = recompose_mask_free(
+                ep_all_samples[epi],
+                ep_all_sfg[epi],
+                ep_all_sval[epi],
+                scene_bg_bank,
+                swap_prob=0.95,
+                allow_hflip=False,
+                max_shift=4,
+            )
+            epc_in, epc_fg, epc_val = recompose_choices_mask_free(
+                ep_all_choices[epi], ep_all_cfg[epi], ep_all_cval[epi], scene_bg_bank, swap_prob=0.95, allow_hflip=False
+            )
+            ep_tb = ep_all_targets[epi]
+
+            # Gather target images + self-discovered fg maps for shared identity & episodic LOPO loss
+            l_tb = list_target[li]
+            list_t_imgs = l_in[torch.arange(l_in.size(0), device=dev), l_tb]
+            list_t_fg = l_fg[torch.arange(l_fg.size(0), device=dev), l_tb]
+            list_t_val = l_val[torch.arange(l_val.size(0), device=dev), l_tb]
+
+            ep_t_imgs = epc_in[torch.arange(epc_in.size(0), device=dev), ep_tb]
+            ep_t_fg = epc_fg[torch.arange(epc_fg.size(0), device=dev), ep_tb]
+            ep_t_val = epc_val[torch.arange(epc_val.size(0), device=dev), ep_tb]
+
+            all_imgs = torch.cat(
+                [t_in, list_t_imgs, m_in, ms_in, track_frames[tri, -1], eps_in, ep_t_imgs],
+                dim=0,
+            )
+            all_labels = torch.cat(
+                [
+                    tact_cidx[ti],
+                    list_qidx[li],
+                    mand_cidx[mi],
+                    match_cidx[mai],
+                    track_cidx[tri],
+                    ep_all_scids[epi],
+                    ep_all_tcids[epi],
+                ],
+                dim=0,
+            )
+            all_colors = torch.cat(
+                [
+                    tact_col[ti],
+                    list_col[li],
+                    mand_col[mi],
+                    match_col[mai],
+                    track_col[tri],
+                    ep_all_scols[epi],
+                    ep_all_tcols[epi],
+                ],
+                dim=0,
+            )
+            all_self_fg = torch.cat(
+                [t_fg, list_t_fg, m_fg, ms_fg, tr_fg[tri], eps_fg, ep_t_fg],
+                dim=0,
+            )
+            all_self_valid = torch.cat(
+                [t_val, list_t_val, m_val, ms_val, tr_valid[tri], eps_val, ep_t_val],
+                dim=0,
+            )
+
+            aux_batch: dict[str, torch.Tensor] = {
+                "all_concept_imgs": all_imgs,
+                "all_concept_labels": all_labels,
+                "all_color_labels": all_colors,
+                "self_fg_maps": all_self_fg,
+                "self_fg_valid": all_self_valid,
+                "ep_samples": eps_in,
+                "ep_choices": epc_in,
+                "ep_targets": ep_tb,
+                "ep_sample_cids": ep_all_scids[epi],
+                "ep_target_cids": ep_all_tcids[epi],
+                "ep_mem_samples": ep_mem_s,
+                "ep_mem_targets": ep_mem_t,
+                "ep_mem_left_cids": ep_all_scids,
+                "ep_mem_right_cids": ep_all_tcids,
+                "ep_query_slot_idx": epi,
+                "epoch_idx": torch.tensor(epoch_idx, device=dev),
+                "total_epochs": torch.tensor(total_epochs, device=dev),
+            }
+
+            loss = (
+                loss_tact
+                + loss_listener
+                + loss_mand
+                + loss_tracking
+                + loss_matching
+                + model.compute_auxiliary_loss(aux_batch)
+            )
+
+            # Mask-free two-view supervised contrastive invariance on this mini-batch
+            sc_raw_list = list_choices[li][torch.arange(li.size(0), device=dev), l_tb]
+            sc_raw_list_fg = list_cfg[li][torch.arange(li.size(0), device=dev), l_tb]
+            sc_raw_list_val = list_cvalid[li][torch.arange(li.size(0), device=dev), l_tb]
+
+            sc_raw_ept = ep_all_choices[epi][torch.arange(epi.size(0), device=dev), ep_tb]
+            sc_raw_ept_fg = ep_all_cfg[epi][torch.arange(epi.size(0), device=dev), ep_tb]
+            sc_raw_ept_val = ep_all_cval[epi][torch.arange(epi.size(0), device=dev), ep_tb]
+
+            sc_imgs_b = torch.cat(
+                [tact_imgs[ti], sc_raw_list, mand_imgs[mi], match_samples[mai], ep_all_samples[epi], sc_raw_ept],
+                dim=0,
+            )
+            sc_fg_b = torch.cat(
+                [tact_fg[ti], sc_raw_list_fg, mand_fg[mi], match_sfg[mai], ep_all_sfg[epi], sc_raw_ept_fg],
+                dim=0,
+            )
+            sc_val_b = torch.cat(
+                [tact_valid[ti], sc_raw_list_val, mand_valid[mi], match_svalid[mai], ep_all_sval[epi], sc_raw_ept_val],
+                dim=0,
+            )
+            sc_lbl_b = torch.cat(
+                [tact_cidx[ti], list_qidx[li], mand_cidx[mi], match_cidx[mai], ep_all_scids[epi], ep_all_tcids[epi]],
+                dim=0,
+            )
+            v1, _, _ = recompose_mask_free(
+                sc_imgs_b, sc_fg_b, sc_val_b, scene_bg_bank, swap_prob=0.90, allow_hflip=False
+            )
+            v2, _, _ = recompose_mask_free(
+                sc_imgs_b, sc_fg_b, sc_val_b, scene_bg_bank, swap_prob=0.90, allow_hflip=False
+            )
+            emb_sc = torch.cat([model.encode_embedding(v1), model.encode_embedding(v2)], dim=0)
+            loss_sc = _supervised_contrastive_loss(emb_sc, torch.cat([sc_lbl_b, sc_lbl_b], dim=0), temp=0.14)
+            loss = loss + 0.7 * loss_sc
+
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=2.0)
+            optimizer.step()
+            scheduler.step()
+
+            total_steps += 1
+            last_loss = float(loss.detach().item())
+
+        if on_checkpoint is not None and epoch_idx in ckpt_set:
+            eval_t0 = time.perf_counter()
+            train_elapsed = eval_t0 - t0 - paused_eval_sec
+            model.calibrate_novelty(train_bundle, dev)
+            ckpt_stats = TrainStats(
+                method_name="mask_free_episodic",
+                epochs=epoch_idx,
+                total_steps=total_steps,
+                wall_time_sec=round(train_elapsed, 4),
+                final_loss=round(last_loss, 4),
+            )
+            on_checkpoint(epoch_idx, ckpt_stats)
+            paused_eval_sec += time.perf_counter() - eval_t0
+
+    if not ckpt_set or total_epochs not in ckpt_set:
+        model.calibrate_novelty(train_bundle, dev)
+
+    wall = time.perf_counter() - t0 - paused_eval_sec
+    return TrainStats(
+        method_name="mask_free_episodic",
         epochs=total_epochs,
         total_steps=total_steps,
         wall_time_sec=round(wall, 4),
