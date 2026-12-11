@@ -50,7 +50,7 @@ class BaselineCNN(LabModel):
         self.conv3 = nn.Sequential(
             nn.Conv2d(32, embed_dim, kernel_size=3, stride=2, padding=1),
             nn.BatchNorm2d(embed_dim),
-            nn.ReLU(inplace=True),
+            nn.ReLU(inplace=False),
         )
 
         # Separate task heads (no shared prototype space)
@@ -90,7 +90,7 @@ class BaselineCNN(LabModel):
         self.register_buffer("novelty_threshold", torch.tensor(0.45))
 
     def gradcam_target_layer(self) -> nn.Module:
-        return self.conv3[0]
+        return self.conv3
 
     def encode_spatial(self, images: torch.Tensor) -> torch.Tensor:
         x = self.conv1(images)
@@ -101,7 +101,11 @@ class BaselineCNN(LabModel):
         feat = self.encode_spatial(images)
         return feat.mean(dim=(2, 3))
 
-    def forward_tact(self, images: torch.Tensor) -> TactOutput:
+    def forward_tact(
+        self,
+        images: torch.Tensor,
+        candidate_indices: torch.Tensor | None = None,
+    ) -> TactOutput:
         emb = self.encode_embedding(images)
         local_logits = self.tact_head(emb)  # (B, 4)
         probs = F.softmax(local_logits, dim=-1)
@@ -115,7 +119,12 @@ class BaselineCNN(LabModel):
         )
         idx_tensor = torch.tensor(self.tact_global_indices, device=images.device, dtype=torch.long)
         global_logits[:, idx_tensor] = local_logits
-        pred_global = global_logits.argmax(dim=-1)
+        if candidate_indices is not None:
+            mask = torch.zeros(self.num_concepts, device=images.device, dtype=torch.bool)
+            mask[candidate_indices] = True
+            pred_global = global_logits.masked_fill(~mask.unsqueeze(0), -1e4).argmax(dim=-1)
+        else:
+            pred_global = global_logits.argmax(dim=-1)
         return TactOutput(
             global_logits=global_logits,
             predicted_concept_idx=pred_global,

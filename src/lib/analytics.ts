@@ -72,11 +72,24 @@ export function compositeGeneralizationScore(row: ContenderReport): number {
   return 0.35 * row.tier1_macro + 0.25 * row.tier2_abstention_acc + 0.4 * row.tier3_macro;
 }
 
+export function contenderEpochs(row: ContenderReport): number {
+  return typeof row.epochs === 'number' && row.epochs > 0 ? row.epochs : row.train_steps;
+}
+
+export function weakestTaskScore(
+  byTask: Record<string, number> | undefined,
+): { task: string; value: number } | null {
+  const entries = Object.entries(byTask ?? {});
+  if (entries.length === 0) return null;
+  entries.sort((a, b) => (a[1] !== b[1] ? a[1] - b[1] : a[0].localeCompare(b[0])));
+  return { task: entries[0][0], value: entries[0][1] };
+}
+
 export function getEpochCheckpoints(run: RunSummary): number[] {
   if (Array.isArray(run.epoch_checkpoints) && run.epoch_checkpoints.length > 0) {
     return run.epoch_checkpoints.slice().sort((a, b) => a - b);
   }
-  const uniq = Array.from(new Set(run.contenders.map((c) => c.train_steps)));
+  const uniq = Array.from(new Set(run.contenders.map((c) => contenderEpochs(c))));
   return uniq.sort((a, b) => a - b);
 }
 
@@ -87,7 +100,7 @@ export function contendersAtSlice(
 ): ContenderReport[] {
   const targetEpochs = epochs ?? Math.max(...getEpochCheckpoints(run));
   const exact = run.contenders.filter(
-    (c) => c.k_shots === kShots && c.train_steps === targetEpochs,
+    (c) => c.k_shots === kShots && contenderEpochs(c) === targetEpochs,
   );
   const rows = exact.length > 0 ? exact : run.contenders.filter((c) => c.k_shots === kShots);
   return rows
@@ -105,13 +118,20 @@ export function extractHeatmaps(
     contenderFilter?: string;
     taskFilter?: string;
     sortBy?: 'worst_focus' | 'best_focus' | 'errors_first';
+    onlyWithImages?: boolean;
   } = {},
 ): HeatmapRecord[] {
-  const { contenderFilter = 'all', taskFilter = 'all', sortBy = 'worst_focus' } = options;
+  const {
+    contenderFilter = 'all',
+    taskFilter = 'all',
+    sortBy = 'worst_focus',
+    onlyWithImages = true,
+  } = options;
   const all: HeatmapRecord[] = [];
   for (const c of run.contenders) {
     if (contenderFilter !== 'all' && c.contender_id !== contenderFilter) continue;
     for (const h of c.heatmaps) {
+      if (onlyWithImages && (!h.image_rel_path || h.image_rel_path.trim().length === 0)) continue;
       if (taskFilter !== 'all' && h.task !== taskFilter) continue;
       all.push(h);
     }
@@ -131,7 +151,7 @@ export function buildLearningCurves(run: RunSummary): LearningCurveSeries[] {
   const groups = new Map<string, ContenderReport[]>();
   for (const row of run.contenders) {
     // Use the highest epoch checkpoint per k so learning curves show data-scaling cleanly
-    if (row.train_steps !== maxEp) continue;
+    if (contenderEpochs(row) !== maxEp) continue;
     const key = `${row.model_name}__${row.method_name}`;
     const list = groups.get(key) ?? [];
     list.push(row);
@@ -237,14 +257,15 @@ export function evaluateContenderInBracket(
   bracket: BracketSpec,
 ): BracketEntry {
   const reasons: string[] = [];
+  const rowEpochs = contenderEpochs(row);
   if (row.k_shots > bracket.max_k_shots) {
     reasons.push(`k_shots=${row.k_shots} exceeds max_k_shots=${bracket.max_k_shots}`);
   }
   if (bracket.max_params != null && row.parameter_count > bracket.max_params) {
     reasons.push(`params=${row.parameter_count} exceeds max_params=${bracket.max_params}`);
   }
-  if (bracket.max_epochs != null && row.train_steps > bracket.max_epochs) {
-    reasons.push(`train_steps=${row.train_steps} exceeds max_epochs=${bracket.max_epochs}`);
+  if (bracket.max_epochs != null && rowEpochs > bracket.max_epochs) {
+    reasons.push(`epochs=${rowEpochs} exceeds max_epochs=${bracket.max_epochs}`);
   }
 
   const eligible = reasons.length === 0;
@@ -304,6 +325,7 @@ export function evaluateContenderInBracket(
     model_name: row.model_name,
     method_name: row.method_name,
     k_shots: row.k_shots,
+    epochs: rowEpochs,
     parameter_count: row.parameter_count,
     eligible,
     disqualification_reason: reasons.length > 0 ? reasons.join('; ') : null,
@@ -433,7 +455,9 @@ export function buildModelTaskMatrix(row: ContenderReport): TaskPhaseRow[] {
       const tier2 = row.tier2_by_task[taskId] ?? 0;
       const hmScores = focusByTask.get(taskId);
       let focus: number | null = null;
-      if (hmScores && hmScores.length > 0) {
+      if (typeof row.focus_by_task?.[taskId] === 'number') {
+        focus = row.focus_by_task[taskId];
+      } else if (hmScores && hmScores.length > 0) {
         focus = hmScores.reduce((acc, v) => acc + v, 0) / hmScores.length;
       } else if (taskId === 'mand') {
         focus = row.mand_lock_focus_score;
@@ -470,10 +494,12 @@ export function buildModelGrid(
     (c) => c.model_name === modelName && c.method_name === methodName,
   );
   const kValues = Array.from(new Set(matching.map((c) => c.k_shots))).sort((a, b) => a - b);
-  const epochValues = Array.from(new Set(matching.map((c) => c.train_steps))).sort((a, b) => a - b);
+  const epochValues = Array.from(new Set(matching.map((c) => contenderEpochs(c)))).sort(
+    (a, b) => a - b,
+  );
   const cells: Record<string, ContenderReport> = {};
   for (const row of matching) {
-    cells[`${row.k_shots}__${row.train_steps}`] = row;
+    cells[`${row.k_shots}__${contenderEpochs(row)}`] = row;
   }
 
   const dataDeltas: number[] = [];

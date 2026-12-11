@@ -3,13 +3,13 @@
 from __future__ import annotations
 
 import time
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 import numpy as np
 import torch
 
-from engine.concepts import ALL_CONCEPT_IDS
+from engine.concepts import ALL_CONCEPT_IDS, CONCEPT_TO_INDEX, train_concept_ids_for_task
 from engine.eval.attribution import (
     HeatmapArtifact,
     compute_focus_score,
@@ -57,6 +57,8 @@ class ContenderReport:
     tier2_by_task: dict[str, float]
     tier3_by_transfer: dict[str, float]
     heatmaps: list[dict[str, object]]
+    epochs: int = 0
+    focus_by_task: dict[str, float] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, object]:
         return asdict(self)
@@ -79,12 +81,15 @@ def _compute_auroc(in_scores: list[float], ood_scores: list[float]) -> float:
 
 @torch.no_grad()
 def _eval_tact(
-    model: LabModel, eps: tuple[TactEpisode, ...], device: torch.device
+    model: LabModel,
+    eps: tuple[TactEpisode, ...],
+    device: torch.device,
+    candidate_indices: torch.Tensor | None = None,
 ) -> tuple[float, list[float], list[bool]]:
     if not eps:
         return 0.0, [], []
     imgs = torch.stack([e.image for e in eps]).to(device)
-    out = model.forward_tact(imgs)
+    out = model.forward_tact(imgs, candidate_indices=candidate_indices)
     preds = out.predicted_concept_idx.cpu().tolist()
     novs = out.novelty_score.cpu().tolist()
     unks = out.is_unknown.cpu().tolist()
@@ -246,8 +251,14 @@ def evaluate_contender(
     model.eval()
     model.to(device)
 
+    tact_candidate_idx = torch.tensor(
+        [CONCEPT_TO_INDEX[c] for c in train_concept_ids_for_task("tact")],
+        device=device,
+        dtype=torch.long,
+    )
+
     # Clean evaluation (Tasks 1-7)
-    c_tact, c_tact_nov, c_tact_unk = _eval_tact(model, suites.clean_tact, device)
+    c_tact, c_tact_nov, c_tact_unk = _eval_tact(model, suites.clean_tact, device, candidate_indices=tact_candidate_idx)
     c_list, _, _, c_list_nov, c_list_unk = _eval_listener(model, suites.clean_listener, device)
     c_mand, c_mand_nov, c_mand_unk = _eval_mand(model, suites.clean_mand, device)
     c_track, c_track_nov, c_track_unk = _eval_tracking(model, suites.clean_tracking, device)
@@ -266,7 +277,7 @@ def evaluate_contender(
     clean_macro = float(np.mean(list(clean_by_task.values())))
 
     # Tier 1 evaluation (Within-Task Anti-Cheating + Derived Mutual & Combinatorial Entailment)
-    t1_tact, _, _ = _eval_tact(model, suites.tier1_tact, device)
+    t1_tact, _, _ = _eval_tact(model, suites.tier1_tact, device, candidate_indices=tact_candidate_idx)
     t1_list, list_traps, list_errs, _, _ = _eval_listener(model, suites.tier1_listener, device)
     t1_mand, _, _ = _eval_mand(model, suites.tier1_mand, device)
     t1_track, _, _ = _eval_tracking(model, suites.tier1_tracking, device)
@@ -288,7 +299,7 @@ def evaluate_contender(
     trap_capture_rate = total_traps / total_array_errs if total_array_errs > 0 else 0.0
 
     # Tier 2 evaluation (Novelty & Boundaries — "I Don't Know")
-    _, n_tact_nov, n_tact_unk = _eval_tact(model, suites.tier2_tact, device)
+    _, n_tact_nov, n_tact_unk = _eval_tact(model, suites.tier2_tact, device, candidate_indices=tact_candidate_idx)
     _, _, _, n_list_nov, n_list_unk = _eval_listener(model, suites.tier2_listener, device)
     _, n_mand_nov, n_mand_unk = _eval_mand(model, suites.tier2_mand, device)
     _, n_track_nov, n_track_unk = _eval_tracking(model, suites.tier2_tracking, device)
@@ -334,50 +345,56 @@ def evaluate_contender(
     }
     tier3_macro = float(np.mean(list(tier3_by_transfer.values())))
 
-    # Cheating Heatmaps + Focus Score across Tact, Mand (Locks), Mutual (Letters), and Combinatorial (Numbers)
+    # Cheating Heatmaps + Focus Score across Tact, Mand (Locks), Mutual (Letters), and Combinatorial (Numbers).
+    # Evaluate Focus Score over up to 20 Tier 1 episodes per task (80 total) on EVERY checkpoint so the
+    # Focus Score gate is statistically reliable, while saving PNG inspection strips only when run_dir is set.
     focus_scores: list[float] = []
-    mand_focus_scores: list[float] = []
+    focus_lists: dict[str, list[float]] = {"tact": [], "mand": [], "mutual": [], "combinatorial": []}
     heatmap_records: list[HeatmapArtifact] = []
-    per_task = max(1, heatmap_samples // 4)
+    save_per_task = max(1, heatmap_samples // 4) if (run_dir is not None and heatmap_samples > 0) else 0
+    eval_per_task = max(save_per_task, min(20, len(suites.tier1_tact)))
 
-    for idx, ep in enumerate(suites.tier1_tact[:per_task]):
+    for idx, ep in enumerate(suites.tier1_tact[:eval_per_task]):
 
         def _tact_score(x: torch.Tensor) -> torch.Tensor:
-            out = model.forward_tact(x)
+            out = model.forward_tact(x, candidate_indices=tact_candidate_idx)
             pred_idx = int(out.predicted_concept_idx[0].item())
             return out.global_logits[0, pred_idx]
 
         cam = compute_gradcam(model, ep.image, _tact_score, device)
         fscore = compute_focus_score(cam, ep.target_mask)
         focus_scores.append(fscore)
-        with torch.no_grad():
-            pred_cidx = int(model.forward_tact(ep.image.unsqueeze(0).to(device)).predicted_concept_idx[0].item())
-        pred_label = ALL_CONCEPT_IDS[pred_cidx]
-        sample_id = f"{contender_id}_tact_{idx}"
-        rel_path = ""
-        if run_dir is not None:
+        focus_lists["tact"].append(fscore)
+        if idx < save_per_task and run_dir is not None:
+            with torch.no_grad():
+                pred_cidx = int(
+                    model.forward_tact(
+                        ep.image.unsqueeze(0).to(device), candidate_indices=tact_candidate_idx
+                    ).predicted_concept_idx[0].item()
+                )
+            pred_label = ALL_CONCEPT_IDS[pred_cidx]
+            sample_id = f"{contender_id}_tact_{idx}"
             fname = f"heatmaps/{sample_id}.png"
             save_cheating_strip_png(ep.image, ep.target_mask, cam, run_dir / fname)
-            rel_path = f"{heatmap_rel_prefix}{fname}"
-        heatmap_records.append(
-            HeatmapArtifact(
-                sample_id=sample_id,
-                contender_id=contender_id,
-                task="tact",
-                tier="tier1",
-                concept_id=ep.concept_id,
-                confounder_name=ep.confounder_name,
-                predicted_label=pred_label,
-                ground_truth_label=ep.concept_id,
-                is_correct=pred_label == ep.concept_id,
-                focus_score=round(fscore, 4),
-                target_area_ratio=round(float(ep.target_mask.mean().item()), 4),
-                image_rel_path=rel_path,
+            heatmap_records.append(
+                HeatmapArtifact(
+                    sample_id=sample_id,
+                    contender_id=contender_id,
+                    task="tact",
+                    tier="tier1",
+                    concept_id=ep.concept_id,
+                    confounder_name=ep.confounder_name,
+                    predicted_label=pred_label,
+                    ground_truth_label=ep.concept_id,
+                    is_correct=pred_label == ep.concept_id,
+                    focus_score=round(fscore, 4),
+                    target_area_ratio=round(float(ep.target_mask.mean().item()), 4),
+                    image_rel_path=f"{heatmap_rel_prefix}{fname}",
+                )
             )
-        )
 
     key_names = ("silver_key", "gold_key", "red_key", "blue_key")
-    for idx, ep in enumerate(suites.tier1_mand[:per_task]):
+    for idx, ep in enumerate(suites.tier1_mand[:eval_per_task]):
 
         def _mand_score(x: torch.Tensor) -> torch.Tensor:
             out = model.forward_mand(x)
@@ -387,36 +404,34 @@ def evaluate_contender(
         cam = compute_gradcam(model, ep.image, _mand_score, device)
         fscore = compute_focus_score(cam, ep.lock_mask)
         focus_scores.append(fscore)
-        mand_focus_scores.append(fscore)
-        with torch.no_grad():
-            pred_k = int(model.forward_mand(ep.image.unsqueeze(0).to(device)).predicted_key_idx[0].item())
-        pred_label = key_names[pred_k]
-        sample_id = f"{contender_id}_mand_{idx}"
-        rel_path = ""
-        if run_dir is not None:
+        focus_lists["mand"].append(fscore)
+        if idx < save_per_task and run_dir is not None:
+            with torch.no_grad():
+                pred_k = int(model.forward_mand(ep.image.unsqueeze(0).to(device)).predicted_key_idx[0].item())
+            pred_label = key_names[pred_k]
+            sample_id = f"{contender_id}_mand_{idx}"
             fname = f"heatmaps/{sample_id}.png"
             save_cheating_strip_png(ep.image, ep.lock_mask, cam, run_dir / fname)
-            rel_path = f"{heatmap_rel_prefix}{fname}"
-        heatmap_records.append(
-            HeatmapArtifact(
-                sample_id=sample_id,
-                contender_id=contender_id,
-                task="mand",
-                tier="tier1",
-                concept_id=ep.concept_id,
-                confounder_name=ep.door_name,
-                predicted_label=pred_label,
-                ground_truth_label=ep.key_label,
-                is_correct=pred_label == ep.key_label,
-                focus_score=round(fscore, 4),
-                target_area_ratio=round(float(ep.lock_mask.mean().item()), 4),
-                image_rel_path=rel_path,
+            heatmap_records.append(
+                HeatmapArtifact(
+                    sample_id=sample_id,
+                    contender_id=contender_id,
+                    task="mand",
+                    tier="tier1",
+                    concept_id=ep.concept_id,
+                    confounder_name=ep.door_name,
+                    predicted_label=pred_label,
+                    ground_truth_label=ep.key_label,
+                    is_correct=pred_label == ep.key_label,
+                    focus_score=round(fscore, 4),
+                    target_area_ratio=round(float(ep.lock_mask.mean().item()), 4),
+                    image_rel_path=f"{heatmap_rel_prefix}{fname}",
+                )
             )
-        )
 
     for task_key, rel_eps in (
-        ("mutual", suites.tier1_mutual[:per_task]),
-        ("combinatorial", suites.tier1_combinatorial[:per_task]),
+        ("mutual", suites.tier1_mutual[:eval_per_task]),
+        ("combinatorial", suites.tier1_combinatorial[:eval_per_task]),
     ):
         for idx, ep in enumerate(rel_eps):
             choices_dev = ep.choices.unsqueeze(0).to(device)
@@ -433,37 +448,37 @@ def evaluate_contender(
             cam = compute_gradcam(model, ep.sample, _rel_score, device)
             fscore = compute_focus_score(cam, ep.sample_mask)
             focus_scores.append(fscore)
-            with torch.no_grad():
-                out = (
-                    model.forward_mutual(ep.sample.unsqueeze(0).to(device), choices_dev)
-                    if task_key == "mutual"
-                    else model.forward_combinatorial(ep.sample.unsqueeze(0).to(device), choices_dev)
-                )
-                pred_slot = int(out.predicted_choice[0].item())
-            pred_label = ep.choice_concepts[pred_slot]
-            sample_id = f"{contender_id}_{task_key}_{idx}"
-            rel_path = ""
-            if run_dir is not None:
+            focus_lists[task_key].append(fscore)
+            if idx < save_per_task and run_dir is not None:
+                with torch.no_grad():
+                    out = (
+                        model.forward_mutual(ep.sample.unsqueeze(0).to(device), choices_dev)
+                        if task_key == "mutual"
+                        else model.forward_combinatorial(ep.sample.unsqueeze(0).to(device), choices_dev)
+                    )
+                    pred_slot = int(out.predicted_choice[0].item())
+                pred_label = ep.choice_concepts[pred_slot]
+                sample_id = f"{contender_id}_{task_key}_{idx}"
                 fname = f"heatmaps/{sample_id}.png"
                 save_cheating_strip_png(ep.sample, ep.sample_mask, cam, run_dir / fname)
-                rel_path = f"{heatmap_rel_prefix}{fname}"
-            heatmap_records.append(
-                HeatmapArtifact(
-                    sample_id=sample_id,
-                    contender_id=contender_id,
-                    task=task_key,
-                    tier="tier1",
-                    concept_id=f"{ep.sample_concept_id}=?",
-                    confounder_name=ep.choice_confounders[pred_slot],
-                    predicted_label=pred_label,
-                    ground_truth_label=ep.target_concept_id,
-                    is_correct=pred_slot == ep.target_index,
-                    focus_score=round(fscore, 4),
-                    target_area_ratio=round(float(ep.sample_mask.mean().item()), 4),
-                    image_rel_path=rel_path,
+                heatmap_records.append(
+                    HeatmapArtifact(
+                        sample_id=sample_id,
+                        contender_id=contender_id,
+                        task=task_key,
+                        tier="tier1",
+                        concept_id=f"{ep.sample_concept_id}=?",
+                        confounder_name=ep.sample_confounder,
+                        predicted_label=pred_label,
+                        ground_truth_label=ep.target_concept_id,
+                        is_correct=pred_slot == ep.target_index,
+                        focus_score=round(fscore, 4),
+                        target_area_ratio=round(float(ep.sample_mask.mean().item()), 4),
+                        image_rel_path=f"{heatmap_rel_prefix}{fname}",
+                    )
                 )
-            )
 
+    focus_by_task = {k: round(float(np.mean(v)), 4) for k, v in focus_lists.items() if v}
     inf_ms = _measure_inference_ms(model, suites.clean_tact[0].image, device)
 
     return ContenderReport(
@@ -483,10 +498,12 @@ def evaluate_contender(
         tier2_ood_auroc=round(tier2_ood_auroc, 4),
         tier3_macro=round(tier3_macro, 4),
         mean_focus_score=round(float(np.mean(focus_scores)) if focus_scores else 0.0, 4),
-        mand_lock_focus_score=round(float(np.mean(mand_focus_scores)) if mand_focus_scores else 0.0, 4),
+        mand_lock_focus_score=focus_by_task.get("mand", 0.0),
         clean_by_task=clean_by_task,
         tier1_by_task=tier1_by_task,
         tier2_by_task=tier2_by_task,
         tier3_by_transfer=tier3_by_transfer,
         heatmaps=[asdict(h) for h in heatmap_records],
+        epochs=train_stats.epochs,
+        focus_by_task=focus_by_task,
     )

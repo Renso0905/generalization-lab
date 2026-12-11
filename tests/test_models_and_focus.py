@@ -5,7 +5,7 @@ import torch
 from engine.assets import build_demo_library
 from engine.eval.attribution import compute_focus_score, compute_gradcam
 from engine.eval.metrics import evaluate_contender
-from engine.methods.trainer import train_model
+from engine.methods.trainer import _augment_images, train_model
 from engine.models import build_model
 from engine.suites import build_evaluation_suites, build_training_bundle
 
@@ -54,3 +54,38 @@ def test_baseline_and_unified_train_and_compute_valid_focus_scores() -> None:
         if model_name == "baseline_cnn":
             # Separate Tact head structurally cannot name Listener animals zero-shot
             assert report.tier3_by_transfer["listener->tact"] == 0.0
+        assert report.epochs == 3
+        assert set(report.focus_by_task.keys()) == {"tact", "mand", "mutual", "combinatorial"}
+
+
+def test_gradcam_on_relational_shared_backbone_and_aligned_mask_augmentation() -> None:
+    lib = build_demo_library()
+    suites = build_evaluation_suites(lib, episodes_per_split=4, image_size=96, seed=3)
+    device = torch.device("cpu")
+
+    # Verify compute_gradcam hooks ONLY the sample pass (1, C, h, w) and not choices (3, C, h, w)
+    model = build_model("unified_proto")
+    ep = suites.tier1_mutual[0]
+    choices_dev = ep.choices.unsqueeze(0).to(device)
+
+    cam = compute_gradcam(
+        model,
+        ep.sample,
+        lambda x: model.forward_mutual(x, choices_dev).choice_logits[0, 0],
+        device=device,
+    )
+    assert cam.shape == (96, 96)
+    assert 0.0 <= compute_focus_score(cam, ep.sample_mask) <= 1.0
+
+    # Verify _augment_images returns shifted masks aligned with shifted images
+    img = torch.zeros((1, 3, 32, 32))
+    mask = torch.zeros((1, 32, 32))
+    img[:, :, 12:18, 12:18] = 1.0
+    mask[:, 12:18, 12:18] = 1.0
+    torch.manual_seed(0)
+    aug_img, aug_mask = _augment_images(img, mask, replace_bg_prob=0.0)
+    assert aug_mask is not None
+    # Foreground pixels in aug_img should still be brighter than background at exact aug_mask locations
+    fg_mean = float(aug_img[:, 0][aug_mask > 0.5].mean().item())
+    bg_mean = float(aug_img[:, 0][aug_mask <= 0.5].mean().item())
+    assert fg_mean > bg_mean + 0.5

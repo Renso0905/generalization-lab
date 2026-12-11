@@ -7,13 +7,14 @@ from dataclasses import dataclass
 import numpy as np
 import torch
 
-from engine.assets import AssetLibrary, CutoutAsset
+from engine.assets import AssetLibrary, CutoutAsset, tint_cutout_rgba
 from engine.compositor import (
     compose_door_lock_scene,
     compose_object_scene,
     compose_tracking_sequence,
 )
 from engine.concepts import (
+    COLOR_TO_INDEX,
     COLOR_TO_MAND_CONCEPT,
     COMBINATORIAL_MET_CHAINS,
     COMBINATORIAL_ONEWAY_CHAINS,
@@ -96,6 +97,11 @@ class EvaluationSuites:
     tier3_letters_to_matching: tuple[MatchingEpisode, ...]
 
 
+def _color_idx_for_cutout(cutout: CutoutAsset) -> int:
+    color_name = cutout.color_label or CONCEPTS_BY_ID[cutout.concept_id].color
+    return COLOR_TO_INDEX.get(color_name, COLOR_TO_INDEX[CONCEPTS_BY_ID[cutout.concept_id].color])
+
+
 def _pick_cutout(
     library: AssetLibrary,
     concept_id: str,
@@ -167,6 +173,7 @@ def build_training_bundle(
                     is_novel=False,
                     confounder_name=bg,
                     exemplar_id=cut.exemplar_id,
+                    color_index=_color_idx_for_cutout(cut),
                 )
             )
 
@@ -181,8 +188,11 @@ def build_training_bundle(
             rng.shuffle(order)
             target_idx = order.index(cid)
             imgs, masks, confs = [], [], []
+            target_cidx = COLOR_TO_INDEX[CONCEPTS_BY_ID[cid].color]
             for item_cid in order:
                 cut = _pick_cutout(library, item_cid, "train", rng)
+                if item_cid == cid:
+                    target_cidx = _color_idx_for_cutout(cut)
                 bg = _confounder_for_concept(item_cid, bg_pool, shortcut_strength, swap=False, rng=rng)
                 sc = compose_object_scene(library, cut, bg, rng, image_size=image_size)
                 imgs.append(sc.image)
@@ -200,6 +210,7 @@ def build_training_bundle(
                     is_novel=False,
                     choice_concepts=(order[0], order[1], order[2]),
                     choice_confounders=(confs[0], confs[1], confs[2]),
+                    target_color_index=target_cidx,
                 )
             )
 
@@ -222,6 +233,7 @@ def build_training_bundle(
                     is_novel=False,
                     door_name=door,
                     exemplar_id=cut.exemplar_id,
+                    color_index=_color_idx_for_cutout(cut),
                 )
             )
 
@@ -255,6 +267,7 @@ def build_training_bundle(
                     is_novel=False,
                     confounder_name=bg,
                     exemplar_id=cut.exemplar_id,
+                    color_index=_color_idx_for_cutout(cut),
                 )
             )
 
@@ -305,6 +318,7 @@ def build_training_bundle(
                     is_novel=False,
                     choice_concepts=(order[0], order[1], order[2]),
                     choice_confounders=(confs[0], confs[1], confs[2]),
+                    sample_color_index=_color_idx_for_cutout(sample_cut),
                 )
             )
 
@@ -432,17 +446,25 @@ def _build_listener_list(
     pool_all = distractor_pool if distractor_pool is not None else concept_ids
     eps: list[ListenerEpisode] = []
     for i in range(count):
-        cid = concept_ids[i % len(concept_ids)]
-        others = [o for o in pool_all if o != cid]
-        d_trap, d_norm = rng.choice(others, size=2, replace=False).tolist()
-
         if is_novel:
-            # Tier 2 novelty: query is an untrained concept, array contains 3 known concepts (or novel items)
-            order = [cid, d_trap, d_norm]
+            # Tier 2 novelty: query is a KNOWN trained concept (prevents symbol-lookup shortcuts!),
+            # while the 3-choice array omits the target and mixes novel items + non-target distractors.
+            query_cid = pool_all[i % len(pool_all)]
+            non_target_known = [o for o in pool_all if o != query_cid]
+            novel_picks = list(concept_ids[:2])
+            if len(novel_picks) < 2:
+                novel_picks = [concept_ids[0]]
+            n_known_fill = 3 - len(novel_picks)
+            known_picks = rng.choice(non_target_known, size=n_known_fill, replace=False).tolist()
+            order = novel_picks + known_picks
             rng.shuffle(order)
+            cid = query_cid
             target_idx = -1
             trap_idx = None
         else:
+            cid = concept_ids[i % len(concept_ids)]
+            others = [o for o in pool_all if o != cid]
+            d_trap, d_norm = rng.choice(others, size=2, replace=False).tolist()
             order = [cid, d_trap, d_norm]
             rng.shuffle(order)
             target_idx = order.index(cid)
@@ -458,6 +480,8 @@ def _build_listener_list(
                 bg = target_old_bg
             elif with_trap and slot == target_idx:
                 bg = _pick_other(bg_pool, target_old_bg, rng)
+            elif is_novel:
+                bg = _confounder_for_concept(item_cid, bg_pool, 1.0, swap=True, rng=rng)
             else:
                 bg = _confounder_for_concept(item_cid, bg_pool, 1.0, swap=hard, rng=rng)
             sc = compose_object_scene(
@@ -517,8 +541,23 @@ def _build_mand_list(
             key_label = MAND_KEY_LABELS[cid]
             old_door = spec.train_confounder
         elif not is_novel and spec.color in COLOR_TO_MAND_CONCEPT:
-            # Tier 3 cross-task: shape/vehicle carrying a learned color placed as door lock emblem
-            mapped_lock = COLOR_TO_MAND_CONCEPT[spec.color]
+            # Tier 3 cross-task: shape/vehicle carrying a learned color placed as door lock emblem.
+            # Ensure actual visual pixels match the ground-truth Mand key color (no mislabeled photo colors).
+            vis_color = cut.color_label or spec.color
+            if vis_color not in COLOR_TO_MAND_CONCEPT:
+                # Prefer an unseen cutout whose natural visual color is a valid Mand key color
+                valid_pool = [
+                    c
+                    for c in library.get_cutouts(cid, split=split)
+                    if (c.color_label or spec.color) in COLOR_TO_MAND_CONCEPT
+                ]
+                if valid_pool:
+                    cut = valid_pool[int(rng.integers(0, len(valid_pool)))]
+                    vis_color = cut.color_label or spec.color
+                else:
+                    cut = tint_cutout_rgba(cut, spec.color)
+                    vis_color = spec.color
+            mapped_lock = COLOR_TO_MAND_CONCEPT[vis_color]
             key_idx = MAND_KEY_ORDER.index(mapped_lock)
             key_label = MAND_KEY_LABELS[mapped_lock]
             old_door = CONCEPTS_BY_ID[mapped_lock].train_confounder
@@ -630,16 +669,31 @@ def _build_matching_list(
     for i in range(count):
         cid = concept_ids[i % len(concept_ids)]
         others = [o for o in pool_all if o != cid]
-        d_trap, d_norm = rng.choice(others, size=2, replace=False).tolist()
+        if is_novel:
+            # Novel sample (e.g. train/bicycle) presented with 3 known distractors -> visually truthful no-match!
+            order = rng.choice(others, size=3, replace=False).tolist()
+            rng.shuffle(order)
+            target_idx = -1
+            trap_idx = None
+        else:
+            d_trap, d_norm = rng.choice(others, size=2, replace=False).tolist()
+            order = [cid, d_trap, d_norm]
+            rng.shuffle(order)
+            target_idx = order.index(cid)
+            trap_idx = order.index(d_trap) if with_trap else None
 
         sample_cut = _pick_cutout(library, cid, split, rng)
         target_cut = (
             _pick_cutout(library, cid, split, rng, exclude_exemplar_id=sample_cut.exemplar_id)
-            if non_identical
+            if (non_identical and not is_novel)
             else sample_cut
         )
         hard = tier in {"tier1", "tier3"}
-        sample_bg = CONCEPTS_BY_ID[cid].train_confounder if not hard else bg_pool[int(rng.integers(0, len(bg_pool)))]
+        sample_bg = (
+            _pick_other(bg_pool, CONCEPTS_BY_ID[cid].train_confounder, rng)
+            if is_novel
+            else (CONCEPTS_BY_ID[cid].train_confounder if not hard else bg_pool[int(rng.integers(0, len(bg_pool)))])
+        )
         sample_sc = compose_object_scene(
             library,
             sample_cut,
@@ -650,11 +704,6 @@ def _build_matching_list(
             center_jitter=0.14 if hard else 0.08,
             rotation_range=(-16.0, 16.0) if hard else (-8.0, 8.0),
         )
-
-        order = [cid, d_trap, d_norm]
-        rng.shuffle(order)
-        target_idx = -1 if is_novel else order.index(cid)
-        trap_idx = order.index(d_trap) if (with_trap and not is_novel) else None
 
         imgs, masks, confs = [], [], []
         for slot, item_cid in enumerate(order):
@@ -771,7 +820,7 @@ def _build_relational_list(
         sample_old_bg = CONCEPTS_BY_ID[sample_cid].train_confounder
         sample_bg = (
             _pick_other(bg_pool, sample_old_bg, rng)
-            if hard
+            if (hard or is_novel)
             else (sample_old_bg if rng.random() < shortcut_strength else _pick_other(bg_pool, sample_old_bg, rng))
         )
         sample_sc = compose_object_scene(
@@ -802,8 +851,11 @@ def _build_relational_list(
             target_cidx = CONCEPT_TO_INDEX[target_cid]
 
         imgs, masks, confs = [], [], []
+        target_col_idx = -1
         for slot, item_cid in enumerate(order):
             c_cut = _pick_cutout(library, item_cid, split, rng)
+            if slot == target_idx:
+                target_col_idx = _color_idx_for_cutout(c_cut)
             if with_trap and trap_idx is not None and slot == trap_idx:
                 # Generalization Probe trap: wrong letter/number wears the sample's exact current background!
                 c_bg = sample_bg
@@ -852,6 +904,8 @@ def _build_relational_list(
                 choice_concepts=(order[0], order[1], order[2]),
                 choice_confounders=(confs[0], confs[1], confs[2]),
                 transfer_tag=transfer_tag,
+                sample_color_index=_color_idx_for_cutout(sample_cut),
+                target_color_index=target_col_idx,
             )
         )
     return tuple(eps)
@@ -859,7 +913,7 @@ def _build_relational_list(
 
 def build_evaluation_suites(
     library: AssetLibrary,
-    episodes_per_split: int = 24,
+    episodes_per_split: int = 80,
     image_size: int = 96,
     sequence_len: int = 4,
     seed: int = 1234,

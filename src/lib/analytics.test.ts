@@ -5,6 +5,7 @@ import {
   buildModelGrid,
   buildModelTaskMatrix,
   compositeGeneralizationScore,
+  contenderEpochs,
   contendersAtKShot,
   DEFAULT_BRACKETS,
   evaluateContenderInBracket,
@@ -15,6 +16,7 @@ import {
   generalizationProbeRate,
   getBracketStandings,
   minShotsToPass,
+  weakestTaskScore,
 } from './analytics';
 import { SAMPLE_RUN_SUMMARY } from './sampleRun';
 import type { RunSummary } from './types';
@@ -164,5 +166,62 @@ describe('Generalization Lab analytics', () => {
     };
     expect(generalizationProbeRate(allWrongMissingMatching)).toBeNull();
     expect(generalizationProbeRate(allWrongMissingBoth)).toBeNull();
+  });
+
+  it('filters imageless heatmaps by default, prefers focus_by_task, and separates epochs from mini-batch train_steps', () => {
+    const base = SAMPLE_RUN_SUMMARY.contenders[5];
+    const minibatch = {
+      ...base,
+      contender_id: 'phase2__k2__e15',
+      k_shots: 2,
+      epochs: 15,
+      train_steps: 180,
+      focus_by_task: { tact: 0.62, mand: 0.51 },
+      heatmaps: [
+        {
+          sample_id: 'no_img',
+          contender_id: 'phase2__k2__e15',
+          task: 'tact',
+          tier: 'tier1',
+          concept_id: 'fork',
+          confounder_name: 'wood_table',
+          predicted_label: 'fork',
+          ground_truth_label: 'fork',
+          is_correct: true,
+          focus_score: 0.05,
+          target_area_ratio: 0.1,
+          image_rel_path: '',
+        },
+        {
+          sample_id: 'has_img',
+          contender_id: 'phase2__k2__e15',
+          task: 'tact',
+          tier: 'tier1',
+          concept_id: 'cup',
+          confounder_name: 'wood_table',
+          predicted_label: 'cup',
+          ground_truth_label: 'cup',
+          is_correct: true,
+          focus_score: 0.42,
+          target_area_ratio: 0.1,
+          image_rel_path: 'runs/x/tact_0.png',
+        },
+      ],
+    };
+    expect(contenderEpochs(minibatch)).toBe(15);
+    const lw = evaluateContenderInBracket(minibatch, DEFAULT_BRACKETS[0]);
+    expect(lw.eligible).toBe(true);
+    expect(lw.status).toBe('PASS');
+
+    const visible = extractHeatmaps({ ...SAMPLE_RUN_SUMMARY, contenders: [minibatch] });
+    expect(visible.map((h) => h.sample_id)).toEqual(['has_img']);
+
+    const matrix = buildModelTaskMatrix(minibatch);
+    const tactRow = matrix.find((r) => r.taskId === 'tact')!;
+    expect(tactRow.focus).toBeCloseTo(0.62, 4);
+    expect(weakestTaskScore({ tact: 0.9, mand: 0.45, listener: 0.8 })).toEqual({
+      task: 'mand',
+      value: 0.45,
+    });
   });
 });

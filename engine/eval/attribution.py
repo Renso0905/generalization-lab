@@ -49,20 +49,25 @@ def compute_gradcam(
     score_fn: Callable[[torch.Tensor], torch.Tensor],
     device: torch.device,
 ) -> torch.Tensor:
-    """Compute upsampled Grad-CAM heatmap (H, W) in [0, 1], with InputxGrad fallback."""
+    """Compute upsampled HiResCAM / Grad-CAM heatmap (H, W) in [0, 1], with InputxGrad fallback.
+
+    Attaches the backward gradient hook directly to the FIRST target-layer activation tensor
+    produced for the batch-size-1 target image `x`. This prevents multi-call corruption when
+    shared backbones also encode context/choice images in the same forward pass, and uses
+    elementwise spatial gradient weighting (HiResCAM) so spatial-attention models and GAP CNNs
+    are attributed fairly on equal footing.
+    """
     model.eval()
     target_layer = model.gradcam_target_layer()
     activations: list[torch.Tensor] = []
     gradients: list[torch.Tensor] = []
 
     def _fwd_hook(_mod: torch.nn.Module, _inp: object, out: torch.Tensor) -> None:
-        activations.append(out)
-
-    def _bwd_hook(_mod: torch.nn.Module, _gin: object, gout: tuple[torch.Tensor, ...]) -> None:
-        gradients.append(gout[0])
+        if not activations and isinstance(out, torch.Tensor) and out.requires_grad and out.shape[0] == 1:
+            activations.append(out)
+            out.register_hook(lambda g: gradients.append(g.detach()))
 
     h_fwd = target_layer.register_forward_hook(_fwd_hook)
-    h_bwd = target_layer.register_full_backward_hook(_bwd_hook)
 
     try:
         x = image.unsqueeze(0).to(device).detach().requires_grad_(True)
@@ -72,14 +77,15 @@ def compute_gradcam(
 
         h, w = image.shape[-2], image.shape[-1]
         if activations and gradients:
-            act = activations[-1].detach()  # (1, C, fh, fw)
-            grad = gradients[-1].detach()  # (1, C, fh, fw)
-            weights = grad.mean(dim=(2, 3), keepdim=True)
-            cam = F.relu((weights * act).sum(dim=1, keepdim=True))
-            cam_up = F.interpolate(cam, size=(h, w), mode="bilinear", align_corners=False)[0, 0]
-            max_val = float(cam_up.max().item())
-            if max_val > 1e-8:
-                return (cam_up / max_val).cpu()
+            act = activations[0].detach()  # (1, C, fh, fw)
+            grad = gradients[0].detach()  # (1, C, fh, fw)
+            if act.shape == grad.shape:
+                # HiResCAM: identical to Grad-CAM for GAP CNNs, spatially faithful for attention pooling
+                cam = F.relu((grad * act).sum(dim=1, keepdim=True))
+                cam_up = F.interpolate(cam, size=(h, w), mode="bilinear", align_corners=False)[0, 0]
+                max_val = float(cam_up.max().item())
+                if max_val > 1e-8:
+                    return (cam_up / max_val).cpu()
 
         # Fallback: absolute input x gradient saliency
         if x.grad is not None:
@@ -90,7 +96,6 @@ def compute_gradcam(
         return torch.zeros((h, w), dtype=torch.float32)
     finally:
         h_fwd.remove()
-        h_bwd.remove()
         model.zero_grad(set_to_none=True)
 
 

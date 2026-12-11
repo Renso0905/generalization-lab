@@ -5,6 +5,7 @@ import {
   contendersAtKShot,
   formatContenderLabel,
   formatPercent,
+  getBracketStandings,
   minShotsToPass,
 } from '../lib/analytics';
 import type { RunSummary } from '../lib/types';
@@ -25,6 +26,9 @@ export function EfficiencyView({ run }: EfficiencyViewProps) {
   const curves = buildLearningCurves(run);
   const maxK = Math.max(...run.k_shots);
   const latestRows = contendersAtKShot(run, maxK);
+  const primaryGates = getBracketStandings(run)[0]?.bracket.gates;
+  const tier1Goal = primaryGates?.min_tier1 ?? 0.8;
+  const tier3Goal = primaryGates?.min_tier3 ?? 0.65;
 
   const width = 680;
   const height = 260;
@@ -47,7 +51,7 @@ export function EfficiencyView({ run }: EfficiencyViewProps) {
     <section aria-label="Information and Processing Efficiency">
       <h2 className="section-heading">Information Efficiency (Few-Shot Learning Curves)</h2>
       <p className="section-note">
-        Measures how few training examples per concept (k = 1, 2, 5, 10) each model needs to pass each tier.
+        Measures how few training examples per concept (k = {kValues.join(', ')}) each model needs to pass each tier.
       </p>
 
       <div className="shot-switcher" role="group" aria-label="Curve metric">
@@ -137,13 +141,13 @@ export function EfficiencyView({ run }: EfficiencyViewProps) {
         <div className="chart-legend">
           {curves.map((series, idx) => {
             const color = SERIES_COLORS[idx % SERIES_COLORS.length];
-            const passT1 = minShotsToPass(series, 'tier1', 0.7);
-            const passT3 = minShotsToPass(series, 'tier3', 0.7);
+            const passT1 = minShotsToPass(series, 'tier1', tier1Goal);
+            const passT3 = minShotsToPass(series, 'tier3', tier3Goal);
             return (
               <span key={series.seriesKey}>
                 <span className="legend-swatch" style={{ backgroundColor: color }} />
-                {series.label} (T1&gt;=70%: {passT1 ? `k=${passT1}` : '—'}, T3&gt;=70%:{' '}
-                {passT3 ? `k=${passT3}` : '—'})
+                {series.label} (T1&gt;={Math.round(tier1Goal * 100)}%: {passT1 ? `k=${passT1}` : '—'}, T3&gt;=
+                {Math.round(tier3Goal * 100)}%: {passT3 ? `k=${passT3}` : '—'})
               </span>
             );
           })}

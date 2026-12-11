@@ -31,7 +31,7 @@ def main(argv: list[str] | None = None) -> int:
         default="15,35,70",
         help="Comma-separated epoch snapshots evaluated in one continuous training pass per k.",
     )
-    run_p.add_argument("--eval-episodes", type=int, default=40, help="Evaluation episodes per split.")
+    run_p.add_argument("--eval-episodes", type=int, default=80, help="Evaluation episodes per split.")
     run_p.add_argument(
         "--shortcut-strength", type=float, default=1.0, help="Confounder correlation during training [0..1]."
     )

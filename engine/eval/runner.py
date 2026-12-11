@@ -6,6 +6,8 @@ import json
 from datetime import datetime, timezone
 from pathlib import Path
 
+import torch
+
 from engine.assets import load_asset_library
 from engine.brackets import evaluate_run_brackets, load_brackets
 from engine.config import LabConfig
@@ -59,6 +61,7 @@ def run_benchmark_suite(
             seed=config.seed,
         )
         for model_name, method_name in contenders:
+            torch.manual_seed(config.seed)
             model = build_model(model_name)
 
             def _on_ckpt(
@@ -80,7 +83,7 @@ def run_benchmark_suite(
                     device=device,
                     run_dir=run_dir if is_heavy_corner else None,
                     heatmap_rel_prefix=rel_prefix,
-                    heatmap_samples=config.heatmap_samples_per_model if is_heavy_corner else 4,
+                    heatmap_samples=config.heatmap_samples_per_model if is_heavy_corner else 0,
                 )
                 reports.append(report)
 

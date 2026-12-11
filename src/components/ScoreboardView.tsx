@@ -1,12 +1,14 @@
 import { useState } from 'react';
 
 import {
+  contenderEpochs,
   contendersAtSlice,
   formatContenderLabel,
   formatGeneralizationShift,
   formatPercent,
   generalizationProbeRate,
   getEpochCheckpoints,
+  weakestTaskScore,
 } from '../lib/analytics';
 import type { ContenderReport, RunSummary } from '../lib/types';
 import { ModelReportCard } from './ModelReportCard';
@@ -50,7 +52,7 @@ export function ScoreboardView({ run, selectedK, onSelectK }: ScoreboardViewProp
     const found = run.contenders.find((r) => r.contender_id === contenderId);
     if (found) {
       onSelectK(found.k_shots);
-      setSelectedEpoch(found.train_steps);
+      setSelectedEpoch(contenderEpochs(found));
       setSelectedId(found.contender_id);
     }
   };
@@ -139,14 +141,34 @@ export function ScoreboardView({ run, selectedK, onSelectK }: ScoreboardViewProp
                       {formatGeneralizationShift(row.generalization_gap)}
                     </span>
                   </td>
-                  <td className="num">{formatPercent(row.tier1_macro)}</td>
+                  <td
+                    className="num"
+                    title={(() => {
+                      const w = weakestTaskScore(row.tier1_by_task);
+                      return w
+                        ? `Macro avg ${formatPercent(row.tier1_macro)} · weakest task: ${w.task} ${formatPercent(w.value)} (bracket gate checks every task >= 80%)`
+                        : undefined;
+                    })()}
+                  >
+                    {formatPercent(row.tier1_macro)}
+                  </td>
                   <td className="num">
                     {(() => {
                       const probe = generalizationProbeRate(row);
                       return probe !== null ? formatPercent(probe) : 'Not available';
                     })()}
                   </td>
-                  <td className="num">{formatPercent(row.tier2_abstention_acc)}</td>
+                  <td
+                    className="num"
+                    title={(() => {
+                      const w = weakestTaskScore(row.tier2_by_task);
+                      return w
+                        ? `Macro avg ${formatPercent(row.tier2_abstention_acc)} · weakest task: ${w.task} ${formatPercent(w.value)} (bracket gate checks every task >= 80%)`
+                        : undefined;
+                    })()}
+                  >
+                    {formatPercent(row.tier2_abstention_acc)}
+                  </td>
                   <td className="num">{formatPercent(row.tier3_macro)}</td>
                   <td className="num">{formatPercent(row.mean_focus_score)}</td>
                   <td className="num">{row.parameter_count.toLocaleString()}</td>

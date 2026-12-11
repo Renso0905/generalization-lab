@@ -329,13 +329,14 @@ def _frame_textured_door(tex_rgb: Image.Image, tint_rgb: tuple[int, int, int]) -
     d = ImageDraw.Draw(door)
     dark = tuple(max(0, int(c * 0.45)) for c in tint_rgb)
     light = tuple(min(255, int(c * 1.25 + 24)) for c in tint_rgb)
-    # Architectural frame + two recessed panels + handle
+    # Subtle architectural frame + two recessed panels + door-tinted handle (avoid bright gold distraction)
+    handle_fill = tuple(min(255, int(c * 0.85 + 28)) for c in tint_rgb)
     d.rectangle([0, 0, SIZE - 1, SIZE - 1], outline=dark, width=6)
     d.rectangle([18, 14, SIZE - 18, 58], outline=dark, width=3)
     d.rectangle([21, 17, SIZE - 21, 55], outline=light, width=1)
     d.rectangle([18, 68, SIZE - 18, SIZE - 14], outline=dark, width=3)
     d.rectangle([21, 71, SIZE - 21, SIZE - 17], outline=light, width=1)
-    d.ellipse([SIZE - 28, SIZE // 2 - 6, SIZE - 16, SIZE // 2 + 6], fill=(215, 198, 140), outline=dark, width=2)
+    d.ellipse([SIZE - 28, SIZE // 2 - 6, SIZE - 16, SIZE // 2 + 6], fill=handle_fill, outline=dark, width=2)
     return door
 
 

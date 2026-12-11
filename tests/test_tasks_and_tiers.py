@@ -1,7 +1,7 @@
 """Verify all 5 tasks and Clean / Tier 1 / Tier 2 / Tier 3 suite contracts."""
 
 from engine.assets import build_demo_library
-from engine.concepts import train_concept_ids_for_task
+from engine.concepts import novel_concept_ids_for_task, train_concept_ids_for_task
 from engine.suites import build_evaluation_suites, build_training_bundle
 
 
@@ -71,3 +71,21 @@ def test_tier3_cross_task_transfer_uses_cross_domain_stimuli() -> None:
     assert {e.sample_concept_id for e in suites.tier3_letters_to_matching}.issubset(
         set(train_concept_ids_for_task("mutual"))
     )
+
+    # Tier 2 Listener & Matching must be visually truthful and free of symbol-lookup shortcuts:
+    # - Tier 2 Listener queries a KNOWN concept while omitting it from choices (mixing novel + distractors)
+    listener_novel = set(novel_concept_ids_for_task("listener"))
+    for ep in suites.tier2_listener:
+        assert ep.query_concept_id in listener_set
+        assert ep.query_concept_id not in ep.choice_concepts
+        assert any(c in listener_novel for c in ep.choice_concepts)
+        assert ep.target_index == -1
+
+    # - Tier 2 Matching presents a novel sample with 3 known distractors (sample is NOT in choices)
+    matching_novel = set(novel_concept_ids_for_task("matching"))
+    matching_train = set(train_concept_ids_for_task("matching"))
+    for ep in suites.tier2_matching:
+        assert ep.sample_concept_id in matching_novel
+        assert ep.sample_concept_id not in ep.choice_concepts
+        assert set(ep.choice_concepts).issubset(matching_train)
+        assert ep.target_index == -1

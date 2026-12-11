@@ -68,8 +68,12 @@ class LabModel(nn.Module, ABC):
         """Return the convolutional layer hooked for Grad-CAM cheating heatmaps."""
 
     @abstractmethod
-    def forward_tact(self, images: torch.Tensor) -> TactOutput:
-        """Task 1: Tact labeling."""
+    def forward_tact(
+        self,
+        images: torch.Tensor,
+        candidate_indices: torch.Tensor | None = None,
+    ) -> TactOutput:
+        """Task 1: Tact labeling (optional candidate_indices restricts argmax to a task subset)."""
 
     @abstractmethod
     def forward_listener(self, choices: torch.Tensor, query_concept_idx: torch.Tensor) -> ListenerOutput:
@@ -94,6 +98,19 @@ class LabModel(nn.Module, ABC):
     @abstractmethod
     def forward_combinatorial(self, sample: torch.Tensor, choices: torch.Tensor) -> MatchingOutput:
         """Task 7: Combinatorial Entailment (visual number cards, 3-choice)."""
+
+    def spatial_focus_map(self, images: torch.Tensor) -> torch.Tensor | None:
+        """Optional normalized spatial foreground map (B, 1, h, w) used by focus regularizers."""
+        _ = images
+        return None
+
+    def compute_auxiliary_loss(self, batch: dict[str, torch.Tensor]) -> torch.Tensor:
+        """Optional architecture-specific structural loss (prototype/attribute/equivalence/focus).
+
+        Phase 2 generated models can override this hook without modifying trainer.py.
+        """
+        first_tensor = next(iter(batch.values()))
+        return first_tensor.new_tensor(0.0, dtype=torch.float32)
 
     def calibrate_novelty(self, train_bundle: TaskTrainBundle, device: torch.device) -> None:
         """Optional post-training calibration of Tier 2 'I don't know' boundaries on train data."""

@@ -3,6 +3,7 @@ import { useState } from 'react';
 import {
   buildModelGrid,
   buildModelTaskMatrix,
+  contenderEpochs,
   formatContenderLabel,
   formatGeneralizationShift,
   formatPercent,
@@ -45,6 +46,23 @@ function metricValueForCell(cell: ContenderReport, metric: GridMetric): number |
   return cell.tier1_macro;
 }
 
+function gridCellTone(metric: GridMetric, val: number | null): string {
+  if (val === null) return '';
+  if (metric === 'focus') {
+    if (val >= 0.2) return 'strong';
+    if (val < 0.1) return 'weak';
+    return '';
+  }
+  if (metric === 'tier3') {
+    if (val >= 0.65) return 'strong';
+    if (val < 0.35) return 'weak';
+    return '';
+  }
+  if (val >= 0.8) return 'strong';
+  if (val < 0.5) return 'weak';
+  return '';
+}
+
 export function ModelReportCard({
   run,
   model,
@@ -66,7 +84,7 @@ export function ModelReportCard({
           <span className="hero-stat-label">Selected Model Report Card</span>
           <h2 className="section-heading bracket-title">
             {formatContenderLabel(model.model_name, model.method_name)} (k={model.k_shots},{' '}
-            {model.train_steps} epochs)
+            {contenderEpochs(model)} epochs)
           </h2>
           <p className="section-note">
             Click any cell in the Examples (k) × Epochs grid below to inspect how this model
@@ -145,13 +163,7 @@ export function ModelReportCard({
                         <td className="num" key={ep}>
                           <button
                             type="button"
-                            className={`grid-cell-btn ${isActive ? 'active' : ''} ${
-                              val !== null && val >= 0.65
-                                ? 'strong'
-                                : val !== null && val < 0.35
-                                  ? 'weak'
-                                  : ''
-                            }`}
+                            className={`grid-cell-btn ${isActive ? 'active' : ''} ${gridCellTone(gridMetric, val)}`}
                             onClick={() => onSelectCheckpoint(cell.contender_id)}
                             aria-pressed={isActive}
                           >
@@ -176,7 +188,8 @@ export function ModelReportCard({
         <div className="spec-item">
           <dt>Training Budget</dt>
           <dd>
-            k={model.k_shots} · {model.train_steps} epochs
+            k={model.k_shots} · {contenderEpochs(model)} epochs
+            {model.train_steps !== contenderEpochs(model) ? ` (${model.train_steps} steps)` : ''}
           </dd>
         </div>
         <div className="spec-item">

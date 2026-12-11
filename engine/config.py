@@ -22,7 +22,7 @@ class LabConfig:
     assets_dir: str | None = None
     brackets_config: str | None = None
     output_dir: str = "public/runs"
-    eval_episodes_per_split: int = 40
+    eval_episodes_per_split: int = 80
     epochs: int = 70
     batch_size: int = 16
     learning_rate: float = 1e-3
