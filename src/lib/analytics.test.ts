@@ -85,7 +85,7 @@ describe('Generalization Lab analytics', () => {
     expect(formatPercent(worst[0].focus_score)).toBe('7.0%');
   });
 
-  it('enforces dual-cap (k-shot + epoch) limits and shared mastery gates across 3 weight classes', () => {
+  it('enforces dual-cap (k-shot + epoch) limits and per-task 80% Tier 1 & Tier 2 gates across 3 weight classes', () => {
     const standings = getBracketStandings(SAMPLE_RUN_SUMMARY);
     expect(standings.map((s) => s.bracket.id)).toEqual(['lightweight', 'middleweight', 'heavyweight']);
 
@@ -97,13 +97,32 @@ describe('Generalization Lab analytics', () => {
     expect(disqByEpoch.eligible).toBe(false);
     expect(disqByEpoch.status).toBe('DISQUALIFIED');
 
+    // k1Row has tasks in 68%–78% range, so under per-task >= 80% Middleweight stays unclaimed
     const middleweight = standings.find((s) => s.bracket.id === 'middleweight')!;
-    expect(middleweight.winner_contender_id).toBe('unified_proto__supcon_focus__k1');
+    expect(middleweight.winner_contender_id).toBeNull();
 
+    // k10Row clears >= 80% on every task in Tier 1 & Tier 2, plus Tier 3 >= 65%
     const heavyweight = standings.find((s) => s.bracket.id === 'heavyweight')!;
     expect(heavyweight.winner_contender_id).toBe('unified_proto__supcon_focus__k10');
     const firstGate = heavyweight.entries[0].gate_results[0];
+    expect(firstGate.tasks_passed).toBe(5);
+    expect(firstGate.tasks_total).toBe(5);
     expect(formatGateMargin(firstGate)).toMatch(/^\+/);
+
+    // One weak task must fail the per-task Tier 1 gate even if tier1_macro >= 85%
+    const k10Row = SAMPLE_RUN_SUMMARY.contenders.find(
+      (c) => c.contender_id === 'unified_proto__supcon_focus__k10',
+    )!;
+    const skewed = {
+      ...k10Row,
+      tier1_macro: 0.88,
+      tier1_by_task: { ...k10Row.tier1_by_task, tact: 0.4 },
+    };
+    const skewedVerdict = evaluateContenderInBracket(skewed, DEFAULT_BRACKETS[2]);
+    expect(skewedVerdict.status).toBe('FAIL');
+    expect(skewedVerdict.gate_results[0].passed).toBe(false);
+    expect(skewedVerdict.gate_results[0].actual).toBeCloseTo(0.4, 4);
+    expect(skewedVerdict.gate_results[0].tasks_passed).toBe(4);
   });
 
   it('builds a 2D (k x epochs) diagnostic grid and identifies data-limited scaling', () => {

@@ -109,6 +109,7 @@ def run_benchmark_suite(
         "k_shots": list(config.k_shots),
         "epoch_checkpoints": list(checkpoints),
         "epochs": max_ep,
+        "eval_episodes_per_split": config.eval_episodes_per_split,
         "contenders": [r.to_dict() for r in reports],
         "brackets": [s.to_dict() for s in bracket_standings],
     }

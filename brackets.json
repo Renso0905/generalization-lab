@@ -1,15 +1,17 @@
 {
-  "version": 2,
+  "version": 3,
   "brackets": [
     {
       "id": "lightweight",
       "name": "Lightweight",
-      "description": "Pass the full mastery exam using at most 2 examples per concept and 15 training epochs.",
+      "description": "Pass the full mastery exam (every task >= 80% on Tier 1 and Tier 2) using at most 2 examples per concept and 15 training epochs.",
       "max_k_shots": 2,
       "max_epochs": 15,
       "gates": {
-        "min_tier1": 0.65,
-        "min_tier2": 0.65,
+        "min_tier1": 0.8,
+        "tier1_scope": "per_task",
+        "min_tier2": 0.8,
+        "tier2_scope": "per_task",
         "min_tier3": 0.65,
         "min_focus": 0.2,
         "max_gap": 0.3
@@ -18,12 +20,14 @@
     {
       "id": "middleweight",
       "name": "Middleweight",
-      "description": "Pass the full mastery exam using at most 5 examples per concept and 35 training epochs.",
+      "description": "Pass the full mastery exam (every task >= 80% on Tier 1 and Tier 2) using at most 5 examples per concept and 35 training epochs.",
       "max_k_shots": 5,
       "max_epochs": 35,
       "gates": {
-        "min_tier1": 0.65,
-        "min_tier2": 0.65,
+        "min_tier1": 0.8,
+        "tier1_scope": "per_task",
+        "min_tier2": 0.8,
+        "tier2_scope": "per_task",
         "min_tier3": 0.65,
         "min_focus": 0.2,
         "max_gap": 0.3
@@ -32,12 +36,14 @@
     {
       "id": "heavyweight",
       "name": "Heavyweight",
-      "description": "Pass the full mastery exam using at most 10 examples per concept and 70 training epochs.",
+      "description": "Pass the full mastery exam (every task >= 80% on Tier 1 and Tier 2) using at most 10 examples per concept and 70 training epochs.",
       "max_k_shots": 10,
       "max_epochs": 70,
       "gates": {
-        "min_tier1": 0.65,
-        "min_tier2": 0.65,
+        "min_tier1": 0.8,
+        "tier1_scope": "per_task",
+        "min_tier2": 0.8,
+        "tier2_scope": "per_task",
         "min_tier3": 0.65,
         "min_focus": 0.2,
         "max_gap": 0.3

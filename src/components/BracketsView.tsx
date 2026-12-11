@@ -35,9 +35,13 @@ function BracketSection({ standing }: { standing: BracketStandings }) {
       </div>
 
       <div className="gate-thresholds" aria-label="Required passing gates">
-        <span>Tier 1 &gt;= {formatPercent(g.min_tier1)}</span>
-        <span>Tier 2 &gt;= {formatPercent(g.min_tier2)}</span>
-        <span>Tier 3 &gt;= {formatPercent(g.min_tier3)}</span>
+        <span>
+          Tier 1{g.tier1_scope === 'per_task' ? ' (Every Task)' : ''} &gt;= {formatPercent(g.min_tier1)}
+        </span>
+        <span>
+          Tier 2{g.tier2_scope === 'per_task' ? ' (Every Task)' : ''} &gt;= {formatPercent(g.min_tier2)}
+        </span>
+        <span>Tier 3 (Overall) &gt;= {formatPercent(g.min_tier3)}</span>
         <span>Focus &gt;= {formatPercent(g.min_focus)}</span>
         <span>Drop &lt;= {formatPercent(g.max_gap)}</span>
       </div>
@@ -83,9 +87,16 @@ function BracketSection({ standing }: { standing: BracketStandings }) {
                         <span
                           key={gr.gate_id}
                           className={`gate-chip ${gr.passed ? 'pass' : 'fail'}`}
-                          title={`${gr.label}: ${formatPercent(gr.actual)} (${gr.comparator} ${formatPercent(gr.threshold)})`}
+                          title={
+                            gr.detail
+                              ? `${gr.label}: ${gr.detail}`
+                              : `${gr.label}: ${formatPercent(gr.actual)} (${gr.comparator} ${formatPercent(gr.threshold)})`
+                          }
                         >
-                          {gr.gate_id}: {formatPercent(gr.actual)} ({formatGateMargin(gr)})
+                          {gr.gate_id}: {formatPercent(gr.actual)}
+                          {gr.tasks_total != null && gr.tasks_total > 0
+                            ? ` · ${gr.tasks_passed}/${gr.tasks_total}`
+                            : ` (${formatGateMargin(gr)})`}
                         </span>
                       ))}
                     </div>
@@ -113,9 +124,12 @@ export function BracketsView({ run }: BracketsViewProps) {
             {claimedCount} / {standings.length} Brackets Claimed
           </div>
           <p className="section-note">
-            Every weight class uses the exact same 5 graduation gates—only the allowed training
-            budget changes (Lightweight: k&lt;=2 &amp; &lt;=15 epochs; Middleweight: k&lt;=5 &amp;
-            &lt;=35 epochs; Heavyweight: k&lt;=10 &amp; &lt;=70 epochs).
+            Every weight class uses the same 5 graduation gates—Tier 1 and Tier 2 check the weakest
+            individual task so no single skill can hide behind an average, while Tier 3 stays an
+            overall transfer average.
+            {run.eval_episodes_per_split != null
+              ? ` Evaluated on ${run.eval_episodes_per_split} episodes per task split.`
+              : ''}
           </p>
         </div>
         <div>

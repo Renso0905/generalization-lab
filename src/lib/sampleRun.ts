@@ -181,7 +181,7 @@ export const SAMPLE_RUN_SUMMARY: RunSummary = {
       mand_lock_focus_score: 0.79,
       clean_by_task: { tact: 0.98, listener: 0.95, mand: 0.98, tracking: 0.88, matching: 0.91 },
       tier1_by_task: { tact: 0.9, listener: 0.88, mand: 0.88, tracking: 0.84, matching: 0.9 },
-      tier2_by_task: { tact: 0.86, listener: 0.84, mand: 0.88, tracking: 0.78, matching: 0.84 },
+      tier2_by_task: { tact: 0.86, listener: 0.84, mand: 0.88, tracking: 0.81, matching: 0.84 },
       tier3_by_transfer: {
         'tact->matching': 0.84,
         'tact->listener': 0.82,
