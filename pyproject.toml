@@ -9,7 +9,7 @@ description = "Laptop-runnable PyTorch testing lab for measuring generalization,
 requires-python = ">=3.11"
 dependencies = [
   "numpy>=1.26,<3.0",
-  "pillow>=10.0,<12.0",
+  "pillow>=10.0,<14.0",
   "torch>=2.2,<3.0",
 ]
 
@@ -17,6 +17,10 @@ dependencies = [
 dev = [
   "pytest>=8.0,<10.0",
   "ruff>=0.6,<1.0",
+]
+assets = [
+  "rembg>=2.0,<3.0",
+  "onnxruntime>=1.18,<2.0",
 ]
 
 [tool.setuptools.packages.find]
