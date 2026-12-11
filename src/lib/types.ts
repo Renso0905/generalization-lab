@@ -19,6 +19,7 @@ export interface ContenderReport {
   method_name: string;
   k_shots: number;
   parameter_count: number;
+  epochs?: number;
   train_steps: number;
   train_time_sec: number;
   inference_ms_per_sample: number;
@@ -35,6 +36,7 @@ export interface ContenderReport {
   tier1_by_task: Record<string, number>;
   tier2_by_task: Record<string, number>;
   tier3_by_transfer: Record<string, number>;
+  focus_by_task?: Record<string, number>;
   heatmaps: HeatmapRecord[];
 }
 
@@ -76,6 +78,7 @@ export interface BracketEntry {
   model_name: string;
   method_name: string;
   k_shots: number;
+  epochs?: number;
   parameter_count: number;
   eligible: boolean;
   disqualification_reason: string | null;

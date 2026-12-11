@@ -21,6 +21,7 @@ class TactEpisode:
     confounder_name: str
     exemplar_id: str
     transfer_tag: str = ""
+    color_index: int = -1
 
 
 @dataclass(frozen=True)
@@ -38,6 +39,7 @@ class ListenerEpisode:
     choice_concepts: tuple[str, str, str]
     choice_confounders: tuple[str, str, str]
     transfer_tag: str = ""
+    target_color_index: int = -1
 
 
 @dataclass(frozen=True)
@@ -55,6 +57,7 @@ class MandEpisode:
     door_name: str
     exemplar_id: str
     transfer_tag: str = ""
+    color_index: int = -1
 
 
 @dataclass(frozen=True)
@@ -71,6 +74,7 @@ class TrackingEpisode:
     confounder_name: str
     exemplar_id: str
     transfer_tag: str = ""
+    color_index: int = -1
 
 
 @dataclass(frozen=True)
@@ -91,6 +95,7 @@ class MatchingEpisode:
     choice_concepts: tuple[str, str, str]
     choice_confounders: tuple[str, str, str]
     transfer_tag: str = ""
+    sample_color_index: int = -1
 
 
 @dataclass(frozen=True)
@@ -114,3 +119,5 @@ class RelationalEpisode:
     choice_concepts: tuple[str, str, str]
     choice_confounders: tuple[str, str, str]
     transfer_tag: str = ""
+    sample_color_index: int = -1
+    target_color_index: int = -1

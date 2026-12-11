@@ -69,3 +69,33 @@ def test_tier1_listener_and_matching_include_true_shortcut_traps() -> None:
         assert ep.trap_index != ep.target_index
         assert ep.is_non_identical is True
         assert ep.choice_confounders[ep.target_index] != ep.choice_confounders[ep.trap_index]
+
+
+def test_stratified_split_and_visual_color_inference(tmp_path: Path) -> None:
+    # Multi-style car folder: clipart + real photos in distinct visual colors
+    car_dir = tmp_path / "vehicles" / "car"
+    car_dir.mkdir(parents=True)
+    specs = [
+        ("01_fluent3d_00.png", (215, 45, 55, 255)),
+        ("01_fluent3d_01.png", (50, 120, 215, 255)),
+        ("02_noto_00.png", (245, 200, 40, 255)),
+        ("02_noto_01.png", (215, 45, 55, 255)),
+        ("04_photo_00.png", (55, 130, 210, 255)),
+        ("04_photo_01.png", (210, 50, 50, 255)),
+    ]
+    for fname, rgba_col in specs:
+        im = Image.new("RGBA", (48, 48), (0, 0, 0, 0))
+        ImageDraw.Draw(im).rectangle([10, 12, 38, 36], fill=rgba_col)
+        im.save(car_dir / fname)
+
+    lib = load_asset_library(tmp_path)
+    train_items = lib.get_cutouts("car", split="train")
+    unseen_items = lib.get_cutouts("car", split="unseen")
+    assert any("04_photo" in x.exemplar_id for x in train_items)
+    assert any("04_photo" in x.exemplar_id for x in unseen_items)
+    assert any("01_fluent3d" in x.exemplar_id for x in unseen_items)
+
+    by_id = {x.exemplar_id: x for x in lib.get_cutouts("car")}
+    assert by_id["car_04_photo_00"].color_label == "blue"
+    assert by_id["car_04_photo_01"].color_label == "red"
+    assert by_id["car_02_noto_00"].color_label == "gold"

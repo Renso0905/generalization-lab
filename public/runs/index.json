@@ -1,6 +1,23 @@
 {
   "runs": [
     {
+      "run_id": "lab-v4",
+      "created_at": "2026-12-11T13:27:40.239968+00:00",
+      "assets_source": "assets\\curated",
+      "device": "cuda",
+      "k_shots": [
+        2,
+        5,
+        10
+      ],
+      "epoch_checkpoints": [
+        15,
+        35,
+        70
+      ],
+      "summary_path": "runs/lab-v4/run_summary.json"
+    },
+    {
       "run_id": "lab-v3",
       "created_at": "2026-12-11T12:11:38.944736+00:00",
       "assets_source": "assets\\curated",

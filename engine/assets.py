@@ -18,15 +18,17 @@ Masks are obtained in priority order:
 
 from __future__ import annotations
 
+import colorsys
 import json
 import math
+import warnings
 from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
 from PIL import Image, ImageDraw
 
-from engine.concepts import CONCEPT_SPECS, CONCEPTS_BY_ID
+from engine.concepts import COLOR_TO_INDEX, CONCEPT_SPECS, CONCEPTS_BY_ID
 
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp"}
 
@@ -42,6 +44,7 @@ class CutoutAsset:
     mask: np.ndarray  # float32 (H, W) in {0.0, 1.0}
     source: str
     mask_mode: str  # "alpha" | "explicit_mask" | "auto_segmented" | "demo_vector"
+    color_label: str = ""  # visual dominant color in COLOR_VOCAB (empty falls back to spec.color)
 
 
 @dataclass
@@ -58,7 +61,16 @@ class AssetLibrary:
         if split is None:
             return list(items)
         filtered = [item for item in items if item.split == split]
-        return filtered if filtered else list(items)
+        if filtered:
+            return filtered
+        if items:
+            warnings.warn(
+                f"Concept '{concept_id}' has no exemplars in split='{split}'; "
+                "falling back to all exemplars (risk of train/eval exemplar overlap).",
+                UserWarning,
+                stacklevel=2,
+            )
+        return list(items)
 
     def get_background(self, name: str) -> Image.Image:
         if name in self.backgrounds:
@@ -134,6 +146,127 @@ def extract_mask_from_image(
     return Image.fromarray(out_arr), mask_arr, "auto_segmented"
 
 
+CANONICAL_COLOR_DOMAINS: frozenset[str] = frozenset({"locks", "shapes", "letters", "numbers"})
+
+
+def infer_cutout_color(rgba: Image.Image, mask: np.ndarray, fallback: str) -> str:
+    """Infer an illumination-tolerant visual color label in COLOR_VOCAB from foreground pixels."""
+    arr = np.asarray(rgba.convert("RGBA"), dtype=np.float32)
+    fg = mask > 0.5
+    if not bool(fg.any()):
+        return fallback
+    px = arr[fg][:, :3] / 255.0
+    cmax = px.max(axis=1)
+    cmin = px.min(axis=1)
+    delta = cmax - cmin
+    # Prefer chromatic pixels when >= 25% of foreground has clear saturation
+    chromatic = (delta > 0.16) & (cmax > 0.18)
+    if float(chromatic.mean()) >= 0.25:
+        rgb = np.median(px[chromatic], axis=0)
+    else:
+        rgb = np.median(px, axis=0)
+
+    r, g, b = float(rgb[0]), float(rgb[1]), float(rgb[2])
+    h, s, v = colorsys.rgb_to_hsv(r, g, b)
+    hue_deg = h * 360.0
+
+    # Achromatic pixels (white / silver / grey / dark metallic)
+    if s < 0.18:
+        return "silver" if v >= 0.45 else "grey"
+
+    if hue_deg < 16.0 or hue_deg >= 340.0:
+        return "red" if v >= 0.35 else "brown"
+    if hue_deg < 36.0:
+        return "orange" if v >= 0.55 else "brown"
+    if hue_deg < 66.0:
+        return "gold" if v >= 0.42 else "tan"
+    if hue_deg < 160.0:
+        return "green"
+    if hue_deg < 195.0:
+        return "teal"
+    if hue_deg < 255.0:
+        return "blue" if v >= 0.30 else "navy"
+    if hue_deg < 305.0:
+        return "purple"
+    return "red" if fallback not in COLOR_TO_INDEX else fallback
+
+
+def tint_cutout_rgba(cutout: CutoutAsset, color_name: str) -> CutoutAsset:
+    """Return a copy of a CutoutAsset tinted cleanly to a canonical COLOR_RGB hue (for Tier 3 Mand emblems)."""
+    target_rgb = COLOR_RGB.get(color_name, (196, 204, 214))
+    arr = np.asarray(cutout.rgba.convert("RGBA"), dtype=np.float32)
+    rgb = arr[:, :, :3] / 255.0
+    alpha = arr[:, :, 3]
+    lum = 0.299 * rgb[:, :, 0] + 0.587 * rgb[:, :, 1] + 0.114 * rgb[:, :, 2]
+    lum_scaled = np.clip(0.24 + lum * 0.72, 0.16, 0.96)
+    tr, tg, tb = [c / 255.0 for c in target_rgb]
+    out = np.zeros_like(arr)
+    spec_hi = np.clip((lum - 0.88) / 0.12, 0.0, 1.0) * 0.22
+    out[:, :, 0] = np.clip(lum_scaled * tr * 1.10 + spec_hi, 0.0, 1.0) * 255.0
+    out[:, :, 1] = np.clip(lum_scaled * tg * 1.10 + spec_hi, 0.0, 1.0) * 255.0
+    out[:, :, 2] = np.clip(lum_scaled * tb * 1.10 + spec_hi, 0.0, 1.0) * 255.0
+    out[:, :, 3] = alpha
+    return CutoutAsset(
+        concept_id=cutout.concept_id,
+        exemplar_id=f"{cutout.exemplar_id}_tint_{color_name}",
+        split=cutout.split,
+        rgba=Image.fromarray(out.astype(np.uint8)),
+        mask=cutout.mask,
+        source=cutout.source,
+        mask_mode=cutout.mask_mode,
+        color_label=color_name,
+    )
+
+
+def _split_paths_stratified(img_paths: list[Path], is_novel: bool = False) -> list[tuple[Path, str]]:
+    """Split exemplars into ('train', 'unseen') stratified across filename style prefixes (e.g. 01_*, 04_photo_*).
+
+    Prevents alphabetical sorting from putting 100% of clipart in train and 100% of real photos in unseen.
+    """
+    n = len(img_paths)
+    if n <= 1:
+        return [(p, "train") for p in img_paths]
+
+    # Group by leading style prefix (e.g. "01", "02", "03", "04") when multiple multi-item style groups exist
+    groups: dict[str, list[Path]] = {}
+    for p in img_paths:
+        prefix = p.stem.split("_", 1)[0]
+        groups.setdefault(prefix, []).append(p)
+
+    has_multi_item_group = any(len(g) >= 2 for g in groups.values())
+    if len(groups) >= 2 and has_multi_item_group:
+        split_by_path: dict[Path, str] = {}
+        singletons: list[Path] = []
+        for g_paths in groups.values():
+            if len(g_paths) == 1:
+                singletons.append(g_paths[0])
+                continue
+            n_unseen = max(1, len(g_paths) // 2) if is_novel else max(1, len(g_paths) // 4)
+            n_train = max(1, len(g_paths) - n_unseen)
+            for idx, p in enumerate(g_paths):
+                split_by_path[p] = "train" if idx < n_train else "unseen"
+
+        if singletons:
+            if len(singletons) == 1:
+                split_by_path[singletons[0]] = "train"
+            else:
+                n_s_unseen = max(1, len(singletons) // 2) if is_novel else max(1, len(singletons) // 4)
+                n_s_train = max(1, len(singletons) - n_s_unseen)
+                for idx, p in enumerate(singletons):
+                    split_by_path[p] = "train" if idx < n_s_train else "unseen"
+
+        return [(p, split_by_path[p]) for p in img_paths]
+
+    # Flat directories or all-unique prefixes (e.g. 00_font_*..05_font_*)
+    if is_novel and n >= 4:
+        n_train = max(1, n // 2)
+    else:
+        n_train = max(1, (n * 3) // 4)
+        if n_train >= n:
+            n_train = n - 1
+    return [(p, "train" if idx < n_train else "unseen") for idx, p in enumerate(img_paths)]
+
+
 def load_asset_library(assets_dir: str | Path | None = None, seed: int = 42) -> AssetLibrary:
     """Load curated assets from a local directory, filling any missing slots from the demo pack."""
     demo = build_demo_library(seed=seed)
@@ -180,13 +313,16 @@ def load_asset_library(assets_dir: str | Path | None = None, seed: int = 42) -> 
             continue
 
         loaded: list[CutoutAsset] = []
-        n_train = max(1, (len(img_paths) * 3) // 4) if len(img_paths) > 1 else 1
-        for idx, p in enumerate(img_paths):
+        for p, split in _split_paths_stratified(img_paths, is_novel=spec.is_novel):
             sibling_mask = p.with_name(f"{p.stem}_mask.png")
             alt_mask = found_dir / "masks" / f"{p.stem}.png"
             mask_path = sibling_mask if sibling_mask.exists() else (alt_mask if alt_mask.exists() else None)
             rgba, mask, mask_mode = extract_mask_from_image(Image.open(p), explicit_mask_path=mask_path)
-            split = "train" if idx < n_train else "unseen"
+            color_lbl = (
+                spec.color
+                if spec.domain in CANONICAL_COLOR_DOMAINS
+                else infer_cutout_color(rgba, mask, fallback=spec.color)
+            )
             loaded.append(
                 CutoutAsset(
                     concept_id=spec.concept_id,
@@ -196,6 +332,7 @@ def load_asset_library(assets_dir: str | Path | None = None, seed: int = 42) -> 
                     mask=mask,
                     source=str(p),
                     mask_mode=mask_mode,
+                    color_label=color_lbl,
                 )
             )
         cutouts[spec.concept_id] = loaded
@@ -626,6 +763,7 @@ def build_demo_library(seed: int = 42, exemplars_per_concept: int = 4) -> AssetL
                     mask=mask,
                     source="demo_vector",
                     mask_mode="demo_vector",
+                    color_label=spec.color,
                 )
             )
         cutouts[spec.concept_id] = items

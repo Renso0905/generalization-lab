@@ -56,7 +56,7 @@ class UnifiedProtoNet(LabModel):
         self.conv3 = nn.Sequential(
             nn.Conv2d(40, embed_dim, kernel_size=3, stride=2, padding=1),
             nn.GroupNorm(8, embed_dim),
-            nn.SiLU(inplace=True),
+            nn.SiLU(inplace=False),
         )
 
         # Learned foreground spatial attention gate (helps isolate target/lock vs background/door)
@@ -108,7 +108,7 @@ class UnifiedProtoNet(LabModel):
         self.register_buffer("global_novelty_threshold", torch.tensor(0.38))
 
     def gradcam_target_layer(self) -> nn.Module:
-        return self.conv3[0]
+        return self.conv3
 
     def encode_spatial(self, images: torch.Tensor) -> torch.Tensor:
         x = self.conv1(images)
@@ -122,6 +122,48 @@ class UnifiedProtoNet(LabModel):
         b, _, h, w = logits.shape
         weights = F.softmax(logits.reshape(b, -1), dim=-1).reshape(b, 1, h, w)
         return weights
+
+    def spatial_focus_map(self, images: torch.Tensor) -> torch.Tensor:
+        return self.spatial_attention_map(images)
+
+    def compute_auxiliary_loss(self, batch: dict[str, torch.Tensor]) -> torch.Tensor:
+        """Prototype alignment, true-color supervision, contrastive equivalence, and foreground focus."""
+        all_imgs = batch["all_concept_imgs"]
+        all_labels = batch["all_concept_labels"]
+        all_colors = batch["all_color_labels"]
+
+        emb_all = self.encode_embedding(all_imgs)
+        protos = F.normalize(self.concept_prototypes, dim=-1)
+        scale = self.logit_scale.clamp(1.0, 25.0)
+        loss_proto = F.cross_entropy(torch.matmul(emb_all, protos.T) * scale, all_labels)
+        loss_color = F.cross_entropy(self.color_head(emb_all), all_colors)
+
+        # Contrastive symmetric equivalence loss: pull (sample, target) together and push non-matching
+        # choices apart in equivalence space to prevent embedding collapse.
+        rel_samples = batch["rel_samples"]
+        rel_choices = batch["rel_choices"]  # (B, 3, C, H, W)
+        rel_targets = batch["rel_targets"]  # (B,)
+        b_rel, n_rel, c_rel, h_rel, w_rel = rel_choices.shape
+        eq_s = self.encode_equivalence(rel_samples)  # (B, D)
+        eq_c = self.encode_equivalence(rel_choices.reshape(b_rel * n_rel, c_rel, h_rel, w_rel)).reshape(
+            b_rel, n_rel, -1
+        )
+        eq_t = eq_c[torch.arange(b_rel, device=rel_choices.device), rel_targets]
+        sim_choices = torch.einsum("bd,bnd->bn", eq_s, eq_c) / 0.15
+        loss_equiv_contrast = F.cross_entropy(sim_choices, rel_targets)
+        # Mild symmetric pull between positive pairs (bounded by contrastive repulsion above)
+        loss_equiv_pull = (1.0 - (eq_s * eq_t).sum(dim=-1)).mean()
+        loss_equiv = 0.7 * loss_equiv_contrast + 0.25 * loss_equiv_pull
+
+        # Foreground attention concentration on exact shifted target/lock masks
+        focus_imgs = batch["focus_imgs"]
+        focus_masks = batch["focus_masks"]
+        attn = self.spatial_attention_map(focus_imgs)
+        down_mask = F.interpolate(focus_masks.unsqueeze(1), size=attn.shape[-2:], mode="area")
+        fg_mass = (attn * (down_mask > 0.05).float()).sum(dim=(1, 2, 3))
+        loss_focus = (1.0 - fg_mass).mean()
+
+        return 0.8 * loss_proto + 0.6 * loss_color + 0.6 * loss_equiv + 0.8 * loss_focus
 
     def encode_embedding(self, images: torch.Tensor) -> torch.Tensor:
         feat = self.encode_spatial(images)
@@ -140,10 +182,18 @@ class UnifiedProtoNet(LabModel):
         calibrated = F.normalize(self.bubble_centers + 1e-8, dim=-1)
         return torch.where(active, calibrated, learned)
 
-    def _bubble_novelty(self, emb: torch.Tensor) -> torch.Tensor:
-        """Compute minimum cosine distance to any active prototype bubble (higher = more novel)."""
+    def _bubble_novelty(
+        self,
+        emb: torch.Tensor,
+        subset_indices: list[int] | None = None,
+    ) -> torch.Tensor:
+        """Compute minimum cosine distance to active prototype bubbles (higher = more novel)."""
         protos = self._effective_prototypes()
-        if bool(self.proto_active.any()):
+        if subset_indices is not None:
+            idx_t = torch.tensor(subset_indices, device=emb.device, dtype=torch.long)
+            active_protos = protos[idx_t]
+            active_radii = self.bubble_radii[idx_t]
+        elif bool(self.proto_active.any()):
             active_protos = protos[self.proto_active]
             active_radii = self.bubble_radii[self.proto_active]
         else:
@@ -155,17 +205,27 @@ class UnifiedProtoNet(LabModel):
         nearest_radius = active_radii[nearest_idx]
         return min_dist - nearest_radius + self.global_novelty_threshold
 
-    def forward_tact(self, images: torch.Tensor) -> TactOutput:
+    def forward_tact(
+        self,
+        images: torch.Tensor,
+        candidate_indices: torch.Tensor | None = None,
+    ) -> TactOutput:
         emb = self.encode_embedding(images)
         protos = self._effective_prototypes()
         scale = self.logit_scale.clamp(1.0, 25.0)
         global_logits = torch.matmul(emb, protos.T) * scale
-        if bool(self.proto_active.any()):
+        if candidate_indices is not None:
+            mask = torch.zeros(self.num_concepts, device=images.device, dtype=torch.bool)
+            mask[candidate_indices] = True
+            pred = global_logits.masked_fill(~mask.unsqueeze(0), -1e4).argmax(dim=-1)
+            novelty = self._bubble_novelty(emb, subset_indices=candidate_indices.tolist())
+        elif bool(self.proto_active.any()):
             masked = global_logits.masked_fill(~self.proto_active.unsqueeze(0), -1e4)
             pred = masked.argmax(dim=-1)
+            novelty = self._bubble_novelty(emb)
         else:
             pred = global_logits.argmax(dim=-1)
-        novelty = self._bubble_novelty(emb)
+            novelty = self._bubble_novelty(emb)
         return TactOutput(
             global_logits=global_logits,
             predicted_concept_idx=pred,
@@ -181,17 +241,16 @@ class UnifiedProtoNet(LabModel):
         scale = self.logit_scale.clamp(1.0, 25.0)
         choice_logits = torch.einsum("bnd,bd->bn", c_emb, q_proto) * scale
 
-        # Novelty: either query concept has no active bubble OR best choice is far from query bubble
+        # Visual novelty only (no symbol-table shortcut): distance from queried prototype to closest choice
         best_sim = torch.einsum("bnd,bd->bn", c_emb, q_proto).max(dim=-1).values
-        dist_novelty = 1.0 - best_sim
-        if bool(self.proto_active.any()):
-            unseen_query = ~self.proto_active[query_concept_idx]
-            dist_novelty = torch.where(unseen_query, torch.ones_like(dist_novelty), dist_novelty)
+        min_dist = 1.0 - best_sim
+        q_radius = self.bubble_radii[query_concept_idx]
+        novelty = min_dist - q_radius + self.global_novelty_threshold
         return ListenerOutput(
             choice_logits=choice_logits,
             predicted_choice=choice_logits.argmax(dim=-1),
-            novelty_score=dist_novelty,
-            is_unknown=dist_novelty > self.global_novelty_threshold,
+            novelty_score=novelty,
+            is_unknown=novelty > self.global_novelty_threshold,
         )
 
     def forward_mand(self, images: torch.Tensor) -> MandOutput:
@@ -208,11 +267,12 @@ class UnifiedProtoNet(LabModel):
         mand_color_logits = color_logits_all[:, color_idx]
         key_logits = 0.5 * proto_logits + 0.5 * mand_color_logits
 
-        # Novelty combines bubble distance with color-head non-mand probability
-        bubble_nov = self._bubble_novelty(emb)
+        # Excess novelty relative to the 4 known lock bubbles + non-mand color probability excess
+        bubble_nov = self._bubble_novelty(emb, subset_indices=self.mand_concept_indices)
         color_probs = F.softmax(color_logits_all, dim=-1)
         non_mand_prob = 1.0 - color_probs[:, color_idx].sum(dim=-1)
-        novelty = 0.65 * bubble_nov + 0.35 * non_mand_prob
+        color_excess = (non_mand_prob - 0.35).clamp(min=0.0)
+        novelty = bubble_nov + 0.35 * color_excess
         return MandOutput(
             key_logits=key_logits,
             predicted_key_idx=key_logits.argmax(dim=-1),
@@ -220,7 +280,7 @@ class UnifiedProtoNet(LabModel):
             is_unknown=novelty > self.global_novelty_threshold,
         )
 
-    def forward_tracking(self, frames: torch.Tensor) -> TrackingOutput:
+    def _track_center_and_embedding(self, frames: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         b, t, c, h, w = frames.shape
         feats = self.encode_spatial(frames.reshape(b * t, c, h, w))
         _, ch, fh, fw = feats.shape
@@ -242,9 +302,13 @@ class UnifiedProtoNet(LabModel):
         cy = (probs * grid_y.unsqueeze(0)).sum(dim=(1, 2))
         pred_center = torch.stack([cx, cy], dim=-1)
 
-        # Extract embedding weighted by the tracked final-frame spatial map for Tier 2 novelty check
+        # Extract embedding weighted by the tracked final-frame spatial map
         pooled = torch.einsum("bhw,bchw->bc", probs, last_feat)
         tracked_emb = F.normalize(self.proj(pooled), dim=-1)
+        return pred_center, tracked_emb
+
+    def forward_tracking(self, frames: torch.Tensor) -> TrackingOutput:
+        pred_center, tracked_emb = self._track_center_and_embedding(frames)
         novelty = self._bubble_novelty(tracked_emb)
         return TrackingOutput(
             pred_center=pred_center,
@@ -326,9 +390,11 @@ class UnifiedProtoNet(LabModel):
                 [e.sample_concept_index for e in train_bundle.matching],
             )
         if train_bundle.tracking:
-            # Collect final-frame embeddings of tracked shapes
-            imgs = torch.stack([e.frames[-1] for e in train_bundle.tracking])
-            _collect(imgs, [e.concept_index for e in train_bundle.tracking])
+            # Calibrate tracking bubbles using the EXACT motion-head pooled embedding used in forward_tracking!
+            frames_t = torch.stack([e.frames for e in train_bundle.tracking]).to(device)
+            _, tracked_embs = self._track_center_and_embedding(frames_t)
+            for emb, cid in zip(tracked_embs, [e.concept_index for e in train_bundle.tracking]):
+                by_concept.setdefault(cid, []).append(emb)
         if train_bundle.mutual:
             s_imgs = torch.stack([e.sample for e in train_bundle.mutual])
             t_imgs = torch.stack([e.choices[e.target_index] for e in train_bundle.mutual])
@@ -342,21 +408,26 @@ class UnifiedProtoNet(LabModel):
 
         self.proto_active.zero_()
         self.bubble_centers.zero_()
-        self.bubble_radii.fill_(0.38)
+        self.bubble_radii.fill_(0.22)
 
         in_dist_values: list[float] = []
         for cid, vecs in by_concept.items():
             stacked = torch.stack(vecs, dim=0)
             center = F.normalize(stacked.mean(dim=0), dim=-1)
             dists = 1.0 - torch.matmul(stacked, center)
-            # Bubble radius covers observed intra-concept spread plus tight safety margin
-            radius = float(dists.max().item()) + 0.12 if len(vecs) > 1 else 0.24
-            radius = max(0.18, min(0.55, radius))
+            # Quantile-based bubble radius prevents single outlier shots from inflating radii to 0.55
+            if len(vecs) > 2:
+                radius = float(torch.quantile(dists, 0.85).item()) + 0.04
+            elif len(vecs) == 2:
+                radius = float(dists.mean().item()) + 0.08
+            else:
+                radius = 0.18
+            radius = max(0.08, min(0.28, radius))
             self.proto_active[cid] = True
             self.bubble_centers[cid] = center
             self.bubble_radii[cid] = radius
             in_dist_values.extend(dists.cpu().tolist())
 
         if in_dist_values:
-            q95 = float(torch.quantile(torch.tensor(in_dist_values), 0.95).item())
-            self.global_novelty_threshold.fill_(max(0.22, min(0.45, q95 + 0.14)))
+            q90 = float(torch.quantile(torch.tensor(in_dist_values), 0.90).item())
+            self.global_novelty_threshold.fill_(max(0.16, min(0.32, q90 + 0.06)))

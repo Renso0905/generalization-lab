@@ -20,6 +20,7 @@ def _make_report(
     method_name: str = "supcon_focus",
     k_shots: int = 2,
     train_steps: int = 15,
+    epochs: int = 0,
     clean: float = 0.90,
     tier1: float = 0.85,
     tier2: float = 0.85,
@@ -55,6 +56,7 @@ def _make_report(
         tier2_by_task=t2_map,
         tier3_by_transfer={},
         heatmaps=[],
+        epochs=epochs if epochs > 0 else train_steps,
     )
 
 
@@ -207,10 +209,26 @@ def test_per_task_tier1_and_tier2_gates_reject_single_weak_task_and_empty_maps()
     assert m_verdict.gate_results[1].passed is False
 
 
-def test_default_eval_episodes_is_40() -> None:
+def test_default_eval_episodes_is_80() -> None:
     from engine.config import LabConfig
 
-    assert LabConfig().eval_episodes_per_split == 40
+    assert LabConfig().eval_episodes_per_split == 80
+
+
+def test_bracket_checks_epochs_separately_from_mini_batch_train_steps() -> None:
+    lightweight = DEFAULT_BRACKETS[0]  # max_k_shots=2, max_epochs=15
+    minibatch_ok = _make_report("phase2__k2__e15", k_shots=2, epochs=15, train_steps=120)
+    verdict = evaluate_contender_in_bracket(minibatch_ok, lightweight)
+    assert verdict.eligible is True
+    assert verdict.status == "PASS"
+    assert verdict.epochs == 15
+
+    too_many_ep = _make_report("phase2__k2__e20", k_shots=2, epochs=20, train_steps=160)
+    v2 = evaluate_contender_in_bracket(too_many_ep, lightweight)
+    assert v2.eligible is False
+    assert v2.status == "DISQUALIFIED"
+    assert v2.disqualification_reason is not None
+    assert "epochs=20" in v2.disqualification_reason
 
 
 def test_bracket_stays_unclaimed_when_no_model_passes_all_gates() -> None:

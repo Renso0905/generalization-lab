@@ -12,8 +12,15 @@ export function HeatmapInspector({ run }: HeatmapInspectorProps) {
   const [taskFilter, setTaskFilter] = useState<string>('all');
   const [sortBy, setSortBy] = useState<'worst_focus' | 'best_focus' | 'errors_first'>('worst_focus');
 
-  const contenderOptions = run.contenders.filter((c) => c.heatmaps.length > 0);
-  const heatmaps = extractHeatmaps(run, { contenderFilter, taskFilter, sortBy });
+  const contenderOptions = run.contenders.filter((c) =>
+    c.heatmaps.some((h) => h.image_rel_path && h.image_rel_path.trim().length > 0),
+  );
+  const heatmaps = extractHeatmaps(run, {
+    contenderFilter,
+    taskFilter,
+    sortBy,
+    onlyWithImages: true,
+  });
 
   return (
     <section aria-label="Cheating Heatmap Inspector">
@@ -78,7 +85,7 @@ export function HeatmapInspector({ run }: HeatmapInspectorProps) {
         <div className="empty-callout">
           No heatmap PNG strips are attached to this preview run yet. Generate a live benchmark run with:
           <br />
-          <code>.\.venv\Scripts\python.exe -m engine.cli run --k-shots 1,2,5,10 --epochs 35 --run-id lab-v1</code>
+          <code>.\.venv\Scripts\python.exe -m engine.cli run --k-shots 2,5,10 --epoch-checkpoints 15,35,70 --eval-episodes 80 --run-id lab-v4</code>
         </div>
       ) : (
         <div className="heatmap-list">

@@ -70,6 +70,7 @@ class BracketEntry:
     gates_total: int
     composite_score: float
     gate_results: tuple[GateResult, ...]
+    epochs: int = 0
 
 
 @dataclass(frozen=True)
@@ -303,12 +304,13 @@ def _evaluate_tier_gate(
 def evaluate_contender_in_bracket(report: ContenderReport, bracket: BracketSpec) -> BracketEntry:
     """Check eligibility and evaluate all pass/fail generalization gates for one contender."""
     disqual_reasons: list[str] = []
+    report_epochs = report.epochs if report.epochs > 0 else report.train_steps
     if report.k_shots > bracket.max_k_shots:
         disqual_reasons.append(f"k_shots={report.k_shots} exceeds max_k_shots={bracket.max_k_shots}")
     if bracket.max_params is not None and report.parameter_count > bracket.max_params:
         disqual_reasons.append(f"params={report.parameter_count} exceeds max_params={bracket.max_params}")
-    if bracket.max_epochs is not None and report.train_steps > bracket.max_epochs:
-        disqual_reasons.append(f"train_steps={report.train_steps} exceeds max_epochs={bracket.max_epochs}")
+    if bracket.max_epochs is not None and report_epochs > bracket.max_epochs:
+        disqual_reasons.append(f"epochs={report_epochs} exceeds max_epochs={bracket.max_epochs}")
 
     eligible = len(disqual_reasons) == 0
     g = bracket.gates
@@ -381,6 +383,7 @@ def evaluate_contender_in_bracket(report: ContenderReport, bracket: BracketSpec)
         gates_total=len(gate_results),
         composite_score=composite_generalization_score(report),
         gate_results=gate_results,
+        epochs=report_epochs,
     )
 
 

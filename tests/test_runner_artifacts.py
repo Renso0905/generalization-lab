@@ -38,13 +38,21 @@ def test_runner_emits_grid_summary_brackets_and_heatmap_pngs(tmp_path: Path) -> 
     assert [b["bracket"]["id"] for b in summary["brackets"]] == ["lightweight", "middleweight", "heavyweight"]
 
     # Heaviest (k=5, epoch=2) corner must have generated PNG cheating strips across Tact, Mand, Mutual, Combinatorial
-    heavy_rows = [c for c in summary["contenders"] if c["k_shots"] == 5 and c["train_steps"] == 2]
+    heavy_rows = [c for c in summary["contenders"] if c["k_shots"] == 5 and c["epochs"] == 2]
     assert len(heavy_rows) == 2
     for row in heavy_rows:
         assert len(row["heatmaps"]) == 4
         assert {"tact", "mand", "mutual", "combinatorial"} == {h["task"] for h in row["heatmaps"]}
+        assert {"tact", "mand", "mutual", "combinatorial"} == set(row["focus_by_task"].keys())
         for hm in row["heatmaps"]:
             rel = hm["image_rel_path"].replace("runs/", "")
             assert (tmp_path / rel).exists()
             assert (tmp_path / rel).stat().st_size > 100
+
+    # Non-heavy checkpoints omit imageless heatmap clutter while still computing focus_by_task
+    light_rows = [c for c in summary["contenders"] if not (c["k_shots"] == 5 and c["epochs"] == 2)]
+    assert len(light_rows) == 6
+    for row in light_rows:
+        assert row["heatmaps"] == []
+        assert {"tact", "mand", "mutual", "combinatorial"} == set(row["focus_by_task"].keys())
     assert payload["run_id"] == "smoke-grid"
