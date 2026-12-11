@@ -1,0 +1,57 @@
+{
+  "version": 1,
+  "brackets": [
+    {
+      "id": "flyweight",
+      "name": "Flyweight (1-Shot)",
+      "description": "Pass the full mastery exam using at most 1 training example per concept.",
+      "max_k_shots": 1,
+      "gates": {
+        "min_tier1": 0.65,
+        "min_tier2": 0.65,
+        "min_tier3": 0.65,
+        "min_focus": 0.2,
+        "max_gap": 0.3
+      }
+    },
+    {
+      "id": "lightweight",
+      "name": "Lightweight (2-Shot)",
+      "description": "Pass the full mastery exam using at most 2 training examples per concept.",
+      "max_k_shots": 2,
+      "gates": {
+        "min_tier1": 0.65,
+        "min_tier2": 0.65,
+        "min_tier3": 0.65,
+        "min_focus": 0.2,
+        "max_gap": 0.3
+      }
+    },
+    {
+      "id": "middleweight",
+      "name": "Middleweight (5-Shot)",
+      "description": "Pass the full mastery exam using at most 5 training examples per concept.",
+      "max_k_shots": 5,
+      "gates": {
+        "min_tier1": 0.65,
+        "min_tier2": 0.65,
+        "min_tier3": 0.65,
+        "min_focus": 0.2,
+        "max_gap": 0.3
+      }
+    },
+    {
+      "id": "heavyweight",
+      "name": "Heavyweight (10-Shot)",
+      "description": "Pass the full mastery exam using at most 10 training examples per concept.",
+      "max_k_shots": 10,
+      "gates": {
+        "min_tier1": 0.65,
+        "min_tier2": 0.65,
+        "min_tier3": 0.65,
+        "min_focus": 0.2,
+        "max_gap": 0.3
+      }
+    }
+  ]
+}

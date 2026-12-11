@@ -38,6 +38,58 @@ export interface ContenderReport {
   heatmaps: HeatmapRecord[];
 }
 
+export interface BracketGates {
+  min_tier1: number;
+  min_tier2: number;
+  min_tier3: number;
+  min_focus: number;
+  max_gap: number;
+}
+
+export interface BracketSpec {
+  id: string;
+  name: string;
+  description: string;
+  max_k_shots: number;
+  gates: BracketGates;
+  max_params?: number | null;
+  max_epochs?: number | null;
+}
+
+export interface BracketGateResult {
+  gate_id: 'tier1' | 'tier2' | 'tier3' | 'focus' | 'gap' | string;
+  label: string;
+  actual: number;
+  threshold: number;
+  comparator: '>=' | '<=' | string;
+  passed: boolean;
+  margin: number;
+}
+
+export interface BracketEntry {
+  contender_id: string;
+  model_name: string;
+  method_name: string;
+  k_shots: number;
+  parameter_count: number;
+  eligible: boolean;
+  disqualification_reason: string | null;
+  passed_all_gates: boolean;
+  status: 'PASS' | 'FAIL' | 'DISQUALIFIED' | string;
+  gates_passed: number;
+  gates_total: number;
+  composite_score: number;
+  gate_results: BracketGateResult[];
+}
+
+export interface BracketStandings {
+  bracket: BracketSpec;
+  winner_contender_id: string | null;
+  passed_count: number;
+  eligible_count: number;
+  entries: BracketEntry[];
+}
+
 export interface RunSummary {
   run_id: string;
   created_at: string;
@@ -48,6 +100,7 @@ export interface RunSummary {
   k_shots: number[];
   epochs: number;
   contenders: ContenderReport[];
+  brackets?: BracketStandings[];
 }
 
 export interface RunIndexEntry {

@@ -19,6 +19,7 @@ class LabConfig:
     seed: int = 42
     device: str = "auto"
     assets_dir: str | None = None
+    brackets_config: str | None = None
     output_dir: str = "public/runs"
     eval_episodes_per_split: int = 24
     epochs: int = 30

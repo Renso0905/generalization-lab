@@ -2,10 +2,17 @@ import { describe, expect, it } from 'vitest';
 
 import {
   buildLearningCurves,
+  buildModelTaskMatrix,
   compositeGeneralizationScore,
   contendersAtKShot,
+  DEFAULT_BRACKETS,
+  evaluateContenderInBracket,
   extractHeatmaps,
+  formatGateMargin,
+  formatGeneralizationShift,
   formatPercent,
+  generalizationProbeRate,
+  getBracketStandings,
   minShotsToPass,
 } from './analytics';
 import { SAMPLE_RUN_SUMMARY } from './sampleRun';
@@ -72,5 +79,40 @@ describe('Generalization Lab analytics', () => {
     const worst = extractHeatmaps(runWithHeatmaps, { sortBy: 'worst_focus' });
     expect(worst[0].sample_id).toBe('door_cheat');
     expect(formatPercent(worst[0].focus_score)).toBe('7.0%');
+  });
+
+  it('enforces bracket k-shot caps and pass/fail gates across weight classes', () => {
+    const standings = getBracketStandings(SAMPLE_RUN_SUMMARY);
+    expect(standings.length).toBe(4);
+
+    const flyweight = standings.find((s) => s.bracket.id === 'flyweight')!;
+    expect(flyweight.winner_contender_id).toBe('unified_proto__supcon_focus__k1');
+    expect(flyweight.passed_count).toBe(1);
+
+    const k10Row = SAMPLE_RUN_SUMMARY.contenders.find(
+      (c) => c.contender_id === 'unified_proto__supcon_focus__k10',
+    )!;
+    const disqualified = evaluateContenderInBracket(k10Row, DEFAULT_BRACKETS[0]);
+    expect(disqualified.eligible).toBe(false);
+    expect(disqualified.status).toBe('DISQUALIFIED');
+
+    const heavyweight = standings.find((s) => s.bracket.id === 'heavyweight')!;
+    expect(heavyweight.winner_contender_id).toBe('unified_proto__supcon_focus__k10');
+    const firstGate = heavyweight.entries[0].gate_results[0];
+    expect(formatGateMargin(firstGate)).toMatch(/^\+/);
+  });
+
+  it('builds a complete 5-task phase matrix for any single contender', () => {
+    const k10Row = SAMPLE_RUN_SUMMARY.contenders.find(
+      (c) => c.contender_id === 'unified_proto__supcon_focus__k10',
+    )!;
+    const matrix = buildModelTaskMatrix(k10Row);
+    expect(matrix.length).toBe(5);
+    expect(matrix[0].taskId).toBe('tact');
+    expect(matrix[2].taskId).toBe('mand');
+    expect(matrix[2].focus).toBe(k10Row.mand_lock_focus_score);
+    expect(matrix[0].drop).toBeCloseTo(matrix[0].clean - matrix[0].tier1, 4);
+    expect(generalizationProbeRate(k10Row)).toBeCloseTo(0.89, 4);
+    expect(formatGeneralizationShift(k10Row.generalization_gap)).toBe('-6.0%');
   });
 });
