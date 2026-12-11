@@ -87,6 +87,14 @@ class LabModel(nn.Module, ABC):
     def forward_matching(self, sample: torch.Tensor, choices: torch.Tensor) -> MatchingOutput:
         """Task 5: VP-MTS matching sample against 3 choices."""
 
+    @abstractmethod
+    def forward_mutual(self, sample: torch.Tensor, choices: torch.Tensor) -> MatchingOutput:
+        """Task 6: Mutual Entailment (visual letter cards, 3-choice)."""
+
+    @abstractmethod
+    def forward_combinatorial(self, sample: torch.Tensor, choices: torch.Tensor) -> MatchingOutput:
+        """Task 7: Combinatorial Entailment (visual number cards, 3-choice)."""
+
     def calibrate_novelty(self, train_bundle: TaskTrainBundle, device: torch.device) -> None:
         """Optional post-training calibration of Tier 2 'I don't know' boundaries on train data."""
         _ = (train_bundle, device)

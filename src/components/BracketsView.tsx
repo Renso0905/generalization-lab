@@ -13,12 +13,16 @@ interface BracketsViewProps {
 function BracketSection({ standing }: { standing: BracketStandings }) {
   const { bracket, entries, winner_contender_id: winnerId, passed_count: passedCount } = standing;
   const g = bracket.gates;
+  const capLabel =
+    bracket.max_epochs != null
+      ? `k <= ${bracket.max_k_shots} examples · <= ${bracket.max_epochs} epochs`
+      : `k <= ${bracket.max_k_shots} examples/concept`;
 
   return (
     <section className="bracket-block" aria-label={bracket.name}>
       <div className="bracket-header">
         <div>
-          <span className="hero-stat-label">Training Cap: k &lt;= {bracket.max_k_shots} examples/concept</span>
+          <span className="hero-stat-label">Dual Cap: {capLabel}</span>
           <h3 className="section-heading bracket-title">{bracket.name}</h3>
           {bracket.description && <p className="section-note">{bracket.description}</p>}
         </div>
@@ -35,18 +39,18 @@ function BracketSection({ standing }: { standing: BracketStandings }) {
         <span>Tier 2 &gt;= {formatPercent(g.min_tier2)}</span>
         <span>Tier 3 &gt;= {formatPercent(g.min_tier3)}</span>
         <span>Focus &gt;= {formatPercent(g.min_focus)}</span>
-        <span>Gap &lt;= {formatPercent(g.max_gap)}</span>
+        <span>Drop &lt;= {formatPercent(g.max_gap)}</span>
       </div>
 
       {entries.length === 0 ? (
-        <p className="section-note">No eligible contenders ran within k &lt;= {bracket.max_k_shots}.</p>
+        <p className="section-note">No eligible checkpoints ran within {capLabel}.</p>
       ) : (
         <div className="table-wrap">
           <table className="lab-table">
             <thead>
               <tr>
                 <th>Contender</th>
-                <th className="num">Shots</th>
+                <th className="num">Budget Used</th>
                 <th>Verdict</th>
                 <th className="num">Gates</th>
                 <th>Gate Breakdown (Actual / Margin)</th>
@@ -56,7 +60,7 @@ function BracketSection({ standing }: { standing: BracketStandings }) {
               {entries.map((entry) => (
                 <tr key={entry.contender_id}>
                   <td>{formatContenderLabel(entry.model_name, entry.method_name)}</td>
-                  <td className="num">k={entry.k_shots}</td>
+                  <td className="num">{entry.contender_id.split('__').slice(2).join(' · ') || `k=${entry.k_shots}`}</td>
                   <td>
                     <span
                       className={`gap-badge ${
@@ -104,20 +108,20 @@ export function BracketsView({ run }: BracketsViewProps) {
     <section aria-label="Training Weight Class Brackets">
       <div className="hero-summary">
         <div className="hero-verdict">
-          <div className="hero-stat-label">Training Weight Classes (brackets.json)</div>
+          <div className="hero-stat-label">3 Dual-Cap Training Weight Classes (brackets.json)</div>
           <div className="hero-stat-value">
             {claimedCount} / {standings.length} Brackets Claimed
           </div>
           <p className="section-note">
-            Every contender is judged strictly inside its training-example budget cap. To win a
-            bracket, a model must clear all 5 pass/fail gates—Tier 1 anti-cheating, Tier 2 novelty,
-            Tier 3 cross-task transfer, Focus Score, and maximum Clean-to-Tier-1 gap.
+            Every weight class uses the exact same 5 graduation gates—only the allowed training
+            budget changes (Lightweight: k&lt;=2 &amp; &lt;=15 epochs; Middleweight: k&lt;=5 &amp;
+            &lt;=35 epochs; Heavyweight: k&lt;=10 &amp; &lt;=70 epochs).
           </p>
         </div>
         <div>
           <div className="hero-stat-label">Editing Bracket Rules</div>
           <p className="section-note">
-            Customize divisions and pass thresholds in <code>brackets.json</code> (or pass{' '}
+            Customize weight classes and pass thresholds in <code>brackets.json</code> (or pass{' '}
             <code>--brackets-config &lt;path&gt;</code> to the CLI) without changing engine code.
           </p>
         </div>

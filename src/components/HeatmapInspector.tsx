@@ -49,9 +49,11 @@ export function HeatmapInspector({ run }: HeatmapInspectorProps) {
             value={taskFilter}
             onChange={(e) => setTaskFilter(e.target.value)}
           >
-            <option value="all">Tact + Mand (Locks)</option>
-            <option value="mand">Mand (Door &amp; Locks only)</option>
-            <option value="tact">Tact (Objects only)</option>
+            <option value="all">All heatmap tasks</option>
+            <option value="mand">Mand (Door &amp; Locks)</option>
+            <option value="tact">Tact (Objects)</option>
+            <option value="mutual">Mutual Entailment (Letters)</option>
+            <option value="combinatorial">Combinatorial Entailment (Numbers)</option>
           </select>
         </div>
 

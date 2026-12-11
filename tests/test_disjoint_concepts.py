@@ -23,7 +23,7 @@ def test_every_task_has_novel_tier2_concepts() -> None:
     for task in TASK_NAMES:
         novel = novel_concept_ids_for_task(task)
         train = train_concept_ids_for_task(task)
-        assert len(train) == 4
+        assert len(train) >= 4
         assert len(novel) >= 1
         for cid in novel:
             assert CONCEPTS_BY_ID[cid].is_novel is True

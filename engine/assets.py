@@ -514,10 +514,88 @@ def _draw_concept_cutout(concept_id: str, variant: int, size: int = 64) -> Image
         d.line([(17, 39), (32, 22), (47, 39), (17, 39)], fill=fill, width=3)
         d.line([(32, 22), (44, 18)], fill=outline, width=3)
 
+    elif concept_id.startswith("letter_") or concept_id.startswith("num_"):
+        glyph = concept_id.split("_", 1)[1].upper()
+        _draw_glyph_card(d, glyph, variant=variant, fill=fill, light=light, outline=outline)
+
     else:
         d.ellipse([12, 12, 52, 52], fill=fill, outline=outline, width=2)
 
     return img
+
+
+def _draw_glyph_card(
+    d: ImageDraw.ImageDraw,
+    glyph: str,
+    variant: int,
+    fill: tuple[int, int, int, int],
+    light: tuple[int, int, int, int],
+    outline: tuple[int, int, int, int],
+) -> None:
+    """Draw a crisp, OS-independent multi-exemplar RGBA letter/number badge cutout."""
+    # Vary badge silhouette slightly across exemplars (rounded card, chamfered badge, bold pill)
+    pad = 6 + (variant % 2) * 2
+    radius = 10 if variant % 2 == 0 else 4
+    d.rounded_rectangle(
+        [pad, pad, 64 - pad, 64 - pad],
+        radius=radius,
+        fill=(248, 245, 238, 255),
+        outline=fill,
+        width=4,
+    )
+    if variant >= 2:
+        d.rounded_rectangle(
+            [pad + 4, pad + 4, 64 - pad - 4, 64 - pad - 4],
+            radius=max(2, radius - 3),
+            outline=light,
+            width=2,
+        )
+
+    # Bold geometric stroke polylines in a 64x64 box (inner glyph box: x in [20..44], y in [16..48])
+    stroke_w = 5 if variant % 2 == 0 else 6
+    strokes: dict[str, list[list[tuple[int, int]]]] = {
+        "A": [[(20, 48), (32, 16), (44, 48)], [(24, 36), (40, 36)]],
+        "B": [
+            [(22, 16), (22, 48)],
+            [(22, 16), (38, 16), (42, 22), (38, 31), (22, 31)],
+            [(22, 31), (40, 31), (44, 39), (39, 48), (22, 48)],
+        ],
+        "C": [[(43, 21), (36, 16), (25, 18), (20, 32), (25, 46), (36, 48), (43, 43)]],
+        "D": [[(22, 16), (22, 48)], [(22, 16), (36, 17), (44, 26), (44, 38), (36, 47), (22, 48)]],
+        "E": [[(42, 16), (22, 16), (22, 48), (42, 48)], [(22, 32), (38, 32)]],
+        "F": [[(42, 16), (22, 16), (22, 48)], [(22, 32), (38, 32)]],
+        "G": [[(43, 21), (36, 16), (24, 18), (20, 32), (24, 46), (38, 48), (43, 40), (43, 33), (33, 33)]],
+        "H": [[(22, 16), (22, 48)], [(42, 16), (42, 48)], [(22, 32), (42, 32)]],
+        "Z": [[(20, 17), (44, 17), (20, 47), (44, 47)]],
+        "0": [[(24, 17), (40, 17), (44, 32), (40, 47), (24, 47), (20, 32), (24, 17)], [(26, 41), (38, 23)]],
+        "1": [[(25, 22), (33, 16), (33, 48)], [(24, 48), (42, 48)]],
+        "2": [[(21, 23), (27, 16), (39, 16), (43, 23), (40, 31), (21, 47), (44, 47)]],
+        "3": [[(21, 18), (39, 17), (42, 24), (32, 31), (43, 38), (39, 47), (21, 46)]],
+        "4": [[(38, 48), (38, 16), (20, 37), (45, 37)]],
+        "5": [[(42, 17), (22, 17), (22, 30), (38, 30), (43, 37), (38, 47), (21, 46)]],
+        "6": [[(41, 18), (28, 16), (21, 26), (21, 42), (28, 48), (40, 46), (43, 37), (38, 31), (22, 32)]],
+        "7": [[(20, 17), (44, 17), (29, 48)]],
+        "8": [
+            [
+                (26, 31),
+                (22, 23),
+                (28, 16),
+                (36, 16),
+                (42, 23),
+                (38, 31),
+                (26, 31),
+                (20, 39),
+                (26, 48),
+                (38, 48),
+                (44, 39),
+                (38, 31),
+            ]
+        ],
+        "9": [[(23, 46), (36, 48), (43, 38), (43, 22), (36, 16), (24, 18), (21, 27), (26, 33), (42, 32)]],
+    }
+    for poly in strokes.get(glyph, [[(20, 20), (44, 44)]]):
+        d.line(poly, fill=outline, width=stroke_w + 2, joint="curve")
+        d.line(poly, fill=fill, width=stroke_w, joint="curve")
 
 
 def build_demo_library(seed: int = 42, exemplars_per_concept: int = 4) -> AssetLibrary:

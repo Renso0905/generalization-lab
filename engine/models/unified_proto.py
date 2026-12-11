@@ -73,6 +73,13 @@ class UnifiedProtoNet(LabModel):
             nn.Linear(embed_dim, embed_dim),
         )
 
+        # Shared symmetric equivalence projection (maps equivalent stimuli A=B, B=C into the same cluster)
+        self.equiv_proj = nn.Sequential(
+            nn.Linear(embed_dim, embed_dim),
+            nn.SiLU(inplace=True),
+            nn.Linear(embed_dim, embed_dim),
+        )
+
         # Shared concept prototype bank ('bubbles') updated via both gradient and episodic calibration
         self.concept_prototypes = nn.Parameter(F.normalize(torch.randn(self.num_concepts, embed_dim), dim=-1))
         self.logit_scale = nn.Parameter(torch.tensor(8.0))
@@ -245,6 +252,11 @@ class UnifiedProtoNet(LabModel):
             is_unknown=novelty > self.global_novelty_threshold,
         )
 
+    def encode_equivalence(self, images: torch.Tensor) -> torch.Tensor:
+        """Map images into a symmetric L2-normalized equivalence space where A=B, B=C collapse together."""
+        base = self.encode_embedding(images)
+        return F.normalize(self.equiv_proj(base), dim=-1)
+
     def forward_matching(self, sample: torch.Tensor, choices: torch.Tensor) -> MatchingOutput:
         b, n, c, h, w = choices.shape
         s_emb = self.encode_embedding(sample)  # (B, D)
@@ -260,6 +272,28 @@ class UnifiedProtoNet(LabModel):
             novelty_score=novelty,
             is_unknown=novelty > self.global_novelty_threshold,
         )
+
+    def _forward_equivalence_array(self, sample: torch.Tensor, choices: torch.Tensor) -> MatchingOutput:
+        b, n, c, h, w = choices.shape
+        s_base = self.encode_embedding(sample)
+        s_eq = F.normalize(self.equiv_proj(s_base), dim=-1)
+        c_base = self.encode_embedding(choices.reshape(b * n, c, h, w))
+        c_eq = F.normalize(self.equiv_proj(c_base), dim=-1).reshape(b, n, -1)
+        scale = self.logit_scale.clamp(1.0, 25.0)
+        choice_logits = torch.einsum("bd,bnd->bn", s_eq, c_eq) * scale
+        novelty = self._bubble_novelty(s_base)
+        return MatchingOutput(
+            choice_logits=choice_logits,
+            predicted_choice=choice_logits.argmax(dim=-1),
+            novelty_score=novelty,
+            is_unknown=novelty > self.global_novelty_threshold,
+        )
+
+    def forward_mutual(self, sample: torch.Tensor, choices: torch.Tensor) -> MatchingOutput:
+        return self._forward_equivalence_array(sample, choices)
+
+    def forward_combinatorial(self, sample: torch.Tensor, choices: torch.Tensor) -> MatchingOutput:
+        return self._forward_equivalence_array(sample, choices)
 
     @torch.no_grad()
     def calibrate_novelty(self, train_bundle: TaskTrainBundle, device: torch.device) -> None:
@@ -295,6 +329,16 @@ class UnifiedProtoNet(LabModel):
             # Collect final-frame embeddings of tracked shapes
             imgs = torch.stack([e.frames[-1] for e in train_bundle.tracking])
             _collect(imgs, [e.concept_index for e in train_bundle.tracking])
+        if train_bundle.mutual:
+            s_imgs = torch.stack([e.sample for e in train_bundle.mutual])
+            t_imgs = torch.stack([e.choices[e.target_index] for e in train_bundle.mutual])
+            _collect(s_imgs, [e.sample_concept_index for e in train_bundle.mutual])
+            _collect(t_imgs, [e.target_concept_index for e in train_bundle.mutual])
+        if train_bundle.combinatorial:
+            s_imgs = torch.stack([e.sample for e in train_bundle.combinatorial])
+            t_imgs = torch.stack([e.choices[e.target_index] for e in train_bundle.combinatorial])
+            _collect(s_imgs, [e.sample_concept_index for e in train_bundle.combinatorial])
+            _collect(t_imgs, [e.target_concept_index for e in train_bundle.combinatorial])
 
         self.proto_active.zero_()
         self.bubble_centers.zero_()

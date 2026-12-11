@@ -4,6 +4,7 @@ from engine.tasks.base import (
     ListenerEpisode,
     MandEpisode,
     MatchingEpisode,
+    RelationalEpisode,
     TactEpisode,
     TrackingEpisode,
 )
@@ -14,4 +15,5 @@ __all__ = [
     "MandEpisode",
     "TrackingEpisode",
     "MatchingEpisode",
+    "RelationalEpisode",
 ]

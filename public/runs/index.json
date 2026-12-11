@@ -1,6 +1,23 @@
 {
   "runs": [
     {
+      "run_id": "lab-v2",
+      "created_at": "2026-12-11T02:29:47.995147+00:00",
+      "assets_source": "demo",
+      "device": "cpu",
+      "k_shots": [
+        2,
+        5,
+        10
+      ],
+      "epoch_checkpoints": [
+        15,
+        35,
+        70
+      ],
+      "summary_path": "runs/lab-v2/run_summary.json"
+    },
+    {
       "run_id": "lab-v1",
       "created_at": "2026-12-10T14:38:44.176531+00:00",
       "assets_source": "demo",

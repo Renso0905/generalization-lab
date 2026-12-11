@@ -1,24 +1,12 @@
 {
-  "version": 1,
+  "version": 2,
   "brackets": [
     {
-      "id": "flyweight",
-      "name": "Flyweight (1-Shot)",
-      "description": "Pass the full mastery exam using at most 1 training example per concept.",
-      "max_k_shots": 1,
-      "gates": {
-        "min_tier1": 0.65,
-        "min_tier2": 0.65,
-        "min_tier3": 0.65,
-        "min_focus": 0.2,
-        "max_gap": 0.3
-      }
-    },
-    {
       "id": "lightweight",
-      "name": "Lightweight (2-Shot)",
-      "description": "Pass the full mastery exam using at most 2 training examples per concept.",
+      "name": "Lightweight",
+      "description": "Pass the full mastery exam using at most 2 examples per concept and 15 training epochs.",
       "max_k_shots": 2,
+      "max_epochs": 15,
       "gates": {
         "min_tier1": 0.65,
         "min_tier2": 0.65,
@@ -29,9 +17,10 @@
     },
     {
       "id": "middleweight",
-      "name": "Middleweight (5-Shot)",
-      "description": "Pass the full mastery exam using at most 5 training examples per concept.",
+      "name": "Middleweight",
+      "description": "Pass the full mastery exam using at most 5 examples per concept and 35 training epochs.",
       "max_k_shots": 5,
+      "max_epochs": 35,
       "gates": {
         "min_tier1": 0.65,
         "min_tier2": 0.65,
@@ -42,9 +31,10 @@
     },
     {
       "id": "heavyweight",
-      "name": "Heavyweight (10-Shot)",
-      "description": "Pass the full mastery exam using at most 10 training examples per concept.",
+      "name": "Heavyweight",
+      "description": "Pass the full mastery exam using at most 10 examples per concept and 70 training epochs.",
       "max_k_shots": 10,
+      "max_epochs": 70,
       "gates": {
         "min_tier1": 0.65,
         "min_tier2": 0.65,

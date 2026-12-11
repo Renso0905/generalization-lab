@@ -1,4 +1,7 @@
+import { useState } from 'react';
+
 import {
+  buildModelGrid,
   buildModelTaskMatrix,
   formatContenderLabel,
   formatGeneralizationShift,
@@ -6,11 +9,15 @@ import {
   generalizationProbeRate,
   TRANSFER_LABELS,
 } from '../lib/analytics';
-import type { ContenderReport } from '../lib/types';
+import type { ContenderReport, RunSummary } from '../lib/types';
 
 interface ModelReportCardProps {
+  run: RunSummary;
   model: ContenderReport;
+  onSelectCheckpoint: (contenderId: string) => void;
 }
+
+type GridMetric = 'tier1' | 'probe' | 'tier2' | 'tier3' | 'focus';
 
 function dropBadgeClass(drop: number): string {
   if (drop >= 0.35) return 'high-cheat';
@@ -24,10 +31,27 @@ function barTone(value: number): string {
   return 'danger';
 }
 
-export function ModelReportCard({ model }: ModelReportCardProps) {
+function metricValueForCell(cell: ContenderReport, metric: GridMetric): number | null {
+  if (metric === 'probe') return generalizationProbeRate(cell);
+  if (metric === 'tier2') return cell.tier2_abstention_acc;
+  if (metric === 'tier3') return cell.tier3_macro;
+  if (metric === 'focus') return cell.mean_focus_score;
+  return cell.tier1_macro;
+}
+
+export function ModelReportCard({
+  run,
+  model,
+  onSelectCheckpoint,
+}: ModelReportCardProps) {
+  const [gridMetric, setGridMetric] = useState<GridMetric>('tier1');
   const rows = buildModelTaskMatrix(model);
+  const perceptualRows = rows.filter((r) => r.group === 'perceptual');
+  const relationalRows = rows.filter((r) => r.group === 'relational');
   const transferEntries = Object.entries(model.tier3_by_transfer);
   const probeRate = generalizationProbeRate(model);
+  const grid = buildModelGrid(run, model.model_name, model.method_name);
+  const hasMultiCellGrid = grid.kValues.length > 1 || grid.epochValues.length > 1;
 
   return (
     <section className="report-card" aria-label="Selected Model Report Card">
@@ -35,13 +59,108 @@ export function ModelReportCard({ model }: ModelReportCardProps) {
         <div>
           <span className="hero-stat-label">Selected Model Report Card</span>
           <h2 className="section-heading bracket-title">
-            {formatContenderLabel(model.model_name, model.method_name)} (k={model.k_shots})
+            {formatContenderLabel(model.model_name, model.method_name)} (k={model.k_shots},{' '}
+            {model.train_steps} epochs)
           </h2>
           <p className="section-note">
-            Task-by-task accuracy across every exam phase, plus model size, training time, and speed.
+            Click any cell in the Examples (k) × Epochs grid below to inspect how this model
+            performed under different data and training budgets.
           </p>
         </div>
       </div>
+
+      {hasMultiCellGrid && (
+        <div className="grid-panel">
+          <div className="grid-panel-head">
+            <div>
+              <h3 className="sub-heading grid-heading">
+                Examples (k) × Practice (Epochs) Matrix
+              </h3>
+              <p className="section-note grid-diagnosis">
+                <strong>Diagnosis:</strong> {grid.bottleneckDiagnosis} (Data shift:{' '}
+                {grid.deltaFromData >= 0 ? '+' : ''}
+                {(grid.deltaFromData * 100).toFixed(1)}% · Epoch shift:{' '}
+                {grid.deltaFromEpochs >= 0 ? '+' : ''}
+                {(grid.deltaFromEpochs * 100).toFixed(1)}%)
+              </p>
+            </div>
+            <div className="shot-switcher" role="group" aria-label="Grid metric">
+              {(
+                [
+                  ['tier1', 'Tier 1'],
+                  ['probe', 'Gen. Probe'],
+                  ['tier2', 'Tier 2'],
+                  ['tier3', 'Tier 3'],
+                  ['focus', 'Focus'],
+                ] as const
+              ).map(([key, label]) => (
+                <button
+                  key={key}
+                  type="button"
+                  className={`shot-pill ${gridMetric === key ? 'active' : ''}`}
+                  onClick={() => setGridMetric(key)}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="table-wrap">
+            <table className="lab-table grid-table">
+              <thead>
+                <tr>
+                  <th>Examples (k) \ Epochs</th>
+                  {grid.epochValues.map((ep) => (
+                    <th className="num" key={ep}>
+                      {ep} epochs
+                    </th>
+                  ))}
+                </tr>
+              </thead>
+              <tbody>
+                {grid.kValues.map((k) => (
+                  <tr key={k}>
+                    <td>
+                      <strong>k = {k}</strong>
+                    </td>
+                    {grid.epochValues.map((ep) => {
+                      const cell = grid.cells[`${k}__${ep}`];
+                      if (!cell) {
+                        return (
+                          <td className="num" key={ep}>
+                            —
+                          </td>
+                        );
+                      }
+                      const isActive = cell.contender_id === model.contender_id;
+                      const val = metricValueForCell(cell, gridMetric);
+                      return (
+                        <td className="num" key={ep}>
+                          <button
+                            type="button"
+                            className={`grid-cell-btn ${isActive ? 'active' : ''} ${
+                              val !== null && val >= 0.65
+                                ? 'strong'
+                                : val !== null && val < 0.35
+                                  ? 'weak'
+                                  : ''
+                            }`}
+                            onClick={() => onSelectCheckpoint(cell.contender_id)}
+                            aria-pressed={isActive}
+                          >
+                            {val !== null ? formatPercent(val) : 'N/A'}
+                          </button>
+                        </td>
+                      );
+                    })}
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
 
       <dl className="spec-strip">
         <div className="spec-item">
@@ -51,7 +170,7 @@ export function ModelReportCard({ model }: ModelReportCardProps) {
         <div className="spec-item">
           <dt>Training Budget</dt>
           <dd>
-            k={model.k_shots} · {model.train_steps} steps
+            k={model.k_shots} · {model.train_steps} epochs
           </dd>
         </div>
         <div className="spec-item">
@@ -68,7 +187,7 @@ export function ModelReportCard({ model }: ModelReportCardProps) {
         </div>
         <div className="spec-item">
           <dt>Generalization Probe</dt>
-          <dd>{formatPercent(probeRate)}</dd>
+          <dd>{probeRate !== null ? formatPercent(probeRate) : 'Not available'}</dd>
         </div>
         <div className="spec-item">
           <dt>Tier 2 OOD AUROC</dt>
@@ -90,7 +209,10 @@ export function ModelReportCard({ model }: ModelReportCardProps) {
             </tr>
           </thead>
           <tbody>
-            {rows.map((r) => (
+            <tr className="group-divider-row">
+              <td colSpan={6}>Perceptual Tasks (1–5)</td>
+            </tr>
+            {perceptualRows.map((r) => (
               <tr key={r.taskId}>
                 <td>{r.taskLabel}</td>
                 <td className="num">{formatPercent(r.clean)}</td>
@@ -104,6 +226,28 @@ export function ModelReportCard({ model }: ModelReportCardProps) {
                 <td className="num">{r.focus !== null ? formatPercent(r.focus) : '—'}</td>
               </tr>
             ))}
+
+            {relationalRows.length > 0 && (
+              <>
+                <tr className="group-divider-row">
+                  <td colSpan={6}>Relational Entailment Tasks (6–7 · RFT)</td>
+                </tr>
+                {relationalRows.map((r) => (
+                  <tr key={r.taskId}>
+                    <td>{r.taskLabel}</td>
+                    <td className="num">{formatPercent(r.clean)}</td>
+                    <td className="num">
+                      <span className={`gap-badge ${dropBadgeClass(r.drop)}`}>
+                        {formatGeneralizationShift(r.drop)}
+                      </span>
+                    </td>
+                    <td className="num">{formatPercent(r.tier1)}</td>
+                    <td className="num">{formatPercent(r.tier2)}</td>
+                    <td className="num">{r.focus !== null ? formatPercent(r.focus) : '—'}</td>
+                  </tr>
+                ))}
+              </>
+            )}
           </tbody>
           <tfoot>
             <tr className="summary-row">

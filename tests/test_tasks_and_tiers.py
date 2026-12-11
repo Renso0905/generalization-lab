@@ -42,3 +42,32 @@ def test_tier3_cross_task_transfer_uses_cross_domain_stimuli() -> None:
     # Cross -> Mand never uses padlocks trained in Mand, yet maps to valid key indices 0..3
     assert {e.concept_id for e in suites.tier3_cross_to_mand}.isdisjoint(mand_set)
     assert all(0 <= e.key_index < 4 for e in suites.tier3_cross_to_mand)
+
+    # Tasks 6 & 7: Mutual Entailment (Letters) and Combinatorial Entailment (Numbers)
+    # Tier 1 Mutual tests ONLY reversed held-out pairs (D->C, H->G) with exact sample_bg trap distractors
+    mutual_t1_pairs = {(e.sample_concept_id, e.target_concept_id) for e in suites.tier1_mutual}
+    assert mutual_t1_pairs == {("letter_d", "letter_c"), ("letter_h", "letter_g")}
+    for e in suites.tier1_mutual:
+        assert e.trap_index is not None and e.trap_index != e.target_index
+        assert e.choice_confounders[e.trap_index] == e.sample_confounder
+        assert e.choice_confounders[e.target_index] != e.sample_confounder
+
+    # Tier 1 Combinatorial tests ONLY derived C=A jumps (6->4, 9->7) with exact sample_bg trap distractors
+    comb_t1_pairs = {(e.sample_concept_id, e.target_concept_id) for e in suites.tier1_combinatorial}
+    assert comb_t1_pairs == {("num_6", "num_4"), ("num_9", "num_7")}
+    for e in suites.tier1_combinatorial:
+        assert e.trap_index is not None and e.trap_index != e.target_index
+        assert e.choice_confounders[e.trap_index] == e.sample_confounder
+        assert e.choice_confounders[e.target_index] != e.sample_confounder
+
+    # Tier 2 novelty for Tasks 6 & 7 uses unpaired Z and 0
+    assert {e.sample_concept_id for e in suites.tier2_mutual} == {"letter_z"}
+    assert {e.sample_concept_id for e in suites.tier2_combinatorial} == {"num_0"}
+
+    # Tier 3 relational cross-task: reverse 1-hop on numbers + matching on letters
+    assert {e.sample_concept_id for e in suites.tier3_numbers_to_mutual}.issubset(
+        set(train_concept_ids_for_task("combinatorial"))
+    )
+    assert {e.sample_concept_id for e in suites.tier3_letters_to_matching}.issubset(
+        set(train_concept_ids_for_task("mutual"))
+    )

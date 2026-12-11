@@ -1,4 +1,4 @@
-"""Standardized episode dataclasses for all 5 core tasks."""
+"""Standardized episode dataclasses for Tasks 1-5 (Perceptual) and 6-7 (Relational RFT)."""
 
 from __future__ import annotations
 
@@ -88,6 +88,29 @@ class MatchingEpisode:
     is_non_identical: bool
     tier: str
     is_novel: bool
+    choice_concepts: tuple[str, str, str]
+    choice_confounders: tuple[str, str, str]
+    transfer_tag: str = ""
+
+
+@dataclass(frozen=True)
+class RelationalEpisode:
+    """Tasks 6 & 7: 3-choice Visual Relational Entailment (Mutual on Letters, Combinatorial on Numbers)."""
+
+    sample: torch.Tensor  # (3, H, W)
+    sample_mask: torch.Tensor  # (H, W)
+    choices: torch.Tensor  # (3, 3, H, W)
+    choice_masks: torch.Tensor  # (3, H, W)
+    sample_concept_id: str
+    sample_concept_index: int
+    target_concept_id: str
+    target_concept_index: int  # -1 for Tier 2 novel/unpaired items
+    target_index: int  # 0..2, or -1 if novel/no-match
+    trap_index: int | None  # index of shortcut-trap distractor sharing sample background
+    task_name: str  # "mutual" or "combinatorial"
+    tier: str
+    is_novel: bool
+    sample_confounder: str
     choice_concepts: tuple[str, str, str]
     choice_confounders: tuple[str, str, str]
     transfer_tag: str = ""
