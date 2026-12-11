@@ -204,9 +204,13 @@ class EpisodicRelationalHead(nn.Module):
             q = retrieved / (norm + 0.10)
 
         w1, w2 = self.hop_weights()
-        pred_vec = w1 * reads[0] + w2 * reads[1]  # (B, D)
         scale = self.choice_scale.clamp(2.0, 25.0)
-        choice_logits = torch.einsum("bd,bnd->bn", pred_vec, choices_emb) * scale
+        # Score each choice against Hop 1 and Hop 2 separately, then combine via soft-OR (logsumexp)
+        # weighted by learned (log w1, log w2) so Hop 1's intermediate vector (e.g. z_5) can NEVER
+        # destructively interfere with Hop 2's derived target (e.g. z_4)!
+        logits_h1 = torch.einsum("bd,bnd->bn", reads[0], choices_emb) * scale + torch.log(w1.clamp(min=1e-4))
+        logits_h2 = torch.einsum("bd,bnd->bn", reads[1], choices_emb) * scale + torch.log(w2.clamp(min=1e-4))
+        choice_logits = torch.logsumexp(torch.stack([logits_h1, logits_h2], dim=0), dim=0)
 
         trace: HopTrace | None = None
         if return_trace:
@@ -274,10 +278,10 @@ def build_lopo_memory_masks(
 
     u_rand = torch.rand((b,), device=device)
     roll_both = (u_rand < drop_both_prob) & can_drop_both
-    # On MET pairs without 2-hop path (A<->B, E<->F), drop direct pair ~75% of the time to balance
+    # On MET pairs without 2-hop path (A<->B, E<->F), drop direct pair ~90% of the time to balance
     # against one-way forward pairs (C->D, G->H, 4->5, 5->6, 7->8, 8->9)!
     roll_same = (~roll_both) & can_drop_same & (
-        ((~can_drop_both) & (u_rand < 0.75)) | (can_drop_both & (u_rand < (drop_both_prob + drop_same_prob)))
+        ((~can_drop_both) & (u_rand < 0.90)) | (can_drop_both & (u_rand < (drop_both_prob + drop_same_prob)))
     )
 
     drop_same_mask = same_dir & roll_same.unsqueeze(1)
@@ -323,38 +327,55 @@ class EpisodicMemoryNet(LabModel):
             nn.Conv2d(32, 1, kernel_size=1),
         )
 
-        # Ventral ("WHAT") identity backbone: 96 -> 48 -> 24 -> 12 (full-object receptive field on fg-isolated RGB)
-        self.stem = nn.Sequential(
-            nn.Conv2d(4, 32, kernel_size=3, stride=2, padding=1, bias=False),
+        # Full-frame shared early feature stem (96 -> 48 -> 24): stays in EXACT 96x96 image coordinates
+        # so HiResCAM (gradcam_target_layer) is 100% spatially aligned with target/lock masks!
+        self.full_stem = nn.Sequential(
+            nn.Conv2d(3, 24, kernel_size=3, stride=2, padding=1, bias=False),
+            nn.GroupNorm(8, 24),
+            nn.SiLU(inplace=False),
+            nn.Conv2d(24, 32, kernel_size=3, stride=2, padding=1, bias=False),
             nn.GroupNorm(8, 32),
             nn.SiLU(inplace=False),
         )
-        self.stage1 = _ResBlock(32, 64, stride=2)
-        self.stage2 = _ResBlock(64, 96, stride=2)
-        self.stage3 = _ResBlock(96, 128, stride=1)
+        self.full_stem_act = self.full_stem[-1]
 
-        # Foreground-centered multi-quadrant pooling (global + TL/TR/BL/BR relative to object center = 5*128=640)
+        # Ventral ("WHAT") foveal identity backbone on 32x32 centered/zoomed object patch:
+        # Input = [fovea_rgb (3) + fovea_full_feat (32) + fovea_fg (1)] = 36 channels, 32 -> 16 -> 8
+        self.ventral_in = nn.Sequential(
+            nn.Conv2d(36, 48, kernel_size=3, stride=1, padding=1, bias=False),
+            nn.GroupNorm(8, 48),
+            nn.SiLU(inplace=False),
+        )
+        self.stage1 = _ResBlock(48, 64, stride=2)  # 32 -> 16
+        self.stage2 = _ResBlock(64, 96, stride=2)  # 16 -> 8
+        self.stage3 = _ResBlock(96, 128, stride=1)  # 8 -> 8 (full centered object receptive field!)
+
+        # Centered foveal 2x2 spatial grid + global pooling = 5 * 128 = 640 (preserves 6 vs 9 layout cleanly!)
         self.proj = nn.Sequential(
             nn.Linear(128 * 5, 160),
             nn.GELU(),
             nn.Linear(160, emb_dim),
         )
 
-        # Shared concept identity prototypes + attribute color head
-        self.concept_prototypes = nn.Parameter(F.normalize(torch.randn(self.num_concepts, emb_dim), dim=-1))
+        # Fixed mutually orthogonal concept prototypes (Neural Collapse / Fixed ETF geometry):
+        # Prevents prototypes of same-color concepts (e.g. navy num_6 & letter_a) from drifting together,
+        # forcing the Ventral CNN to learn true shape distinctions!
+        proto_init = torch.empty(self.num_concepts, emb_dim)
+        nn.init.orthogonal_(proto_init)
+        self.register_buffer("concept_prototypes", F.normalize(proto_init, dim=-1))
         self.logit_scale = nn.Parameter(torch.tensor(14.0))
         self.color_head = nn.Sequential(
-            nn.Linear(emb_dim, 48),
+            nn.Linear(128 * 5, 64),
             nn.SiLU(inplace=False),
-            nn.Linear(48, len(COLOR_TO_INDEX)),
+            nn.Linear(64, len(COLOR_TO_INDEX)),
         )
 
-        # Tracking motion head at 12x12 resolution (operates on Ventral stage3 features)
+        # Tracking motion head at 24x24 full-frame resolution (operates on full_stem features)
         self.motion_head = nn.Sequential(
-            nn.Conv2d(256, 48, kernel_size=3, padding=1, bias=False),
-            nn.GroupNorm(8, 48),
+            nn.Conv2d(64, 32, kernel_size=3, padding=1, bias=False),
+            nn.GroupNorm(8, 32),
             nn.SiLU(inplace=False),
-            nn.Conv2d(48, 1, kernel_size=1),
+            nn.Conv2d(32, 1, kernel_size=1),
         )
 
         # Learned 2-hop asymmetric episodic attention head for Mutual & Combinatorial Entailment
@@ -367,7 +388,8 @@ class EpisodicMemoryNet(LabModel):
         self.register_buffer("global_novelty_threshold", torch.tensor(0.24))
 
     def gradcam_target_layer(self) -> nn.Module:
-        return self.stage3.out_act
+        """Full-frame 24x24 stem layer: gradients flow strictly into the foveated object/lock pixels."""
+        return self.full_stem_act
 
     def parameter_groups(self, base_lr: float, weight_decay: float) -> list[dict[str, object]]:
         """Give compact episodic routing scalars a dedicated LR with zero weight decay so they can learn freely."""
@@ -384,7 +406,7 @@ class EpisodicMemoryNet(LabModel):
         main_params = [p for p in self.parameters() if id(p) not in routing_ids]
         return [
             {"params": main_params, "lr": base_lr, "weight_decay": weight_decay},
-            {"params": routing_params, "lr": 0.04, "weight_decay": 0.0},
+            {"params": routing_params, "lr": 0.06, "weight_decay": 0.0},
         ]
 
     def _dorsal_fg_logits(self, images: torch.Tensor) -> torch.Tensor:
@@ -395,17 +417,69 @@ class EpisodicMemoryNet(LabModel):
         f3_up = F.interpolate(f3, size=f2.shape[-2:], mode="bilinear", align_corners=False)
         return self.fg_head(torch.cat([f2, f3_up], dim=1))
 
-    def _encode_ventral(self, images: torch.Tensor, fg_prob_24: torch.Tensor) -> torch.Tensor:
-        fg_96 = F.interpolate(fg_prob_24, size=images.shape[-2:], mode="bilinear", align_corners=False)
-        x_vent = torch.cat([images * (0.02 + 0.98 * fg_96), fg_96], dim=1)
-        h0 = self.stem(x_vent)
-        h1 = self.stage1(h0)
-        h2 = self.stage2(h1)
-        return self.stage3(h2)
+    def _foveal_box_from_fg(self, fg_prob_24: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Compute centered square foveal crop (cx, cy, half_size) in [-1, 1] coords from 24x24 fg_prob."""
+        b, _c, fh, fw = fg_prob_24.shape
+        sharp = fg_prob_24.pow(2.0) + 1e-5
+        w = sharp / sharp.sum(dim=(2, 3), keepdim=True)
+        ys = torch.linspace(-1.0 + 1.0 / fh, 1.0 - 1.0 / fh, fh, device=fg_prob_24.device).view(1, 1, fh, 1)
+        xs = torch.linspace(-1.0 + 1.0 / fw, 1.0 - 1.0 / fw, fw, device=fg_prob_24.device).view(1, 1, 1, fw)
+        cx = (w * xs).sum(dim=(2, 3)).squeeze(1)  # (B,) in [-1, 1]
+        cy = (w * ys).sum(dim=(2, 3)).squeeze(1)  # (B,) in [-1, 1]
+        var_x = (w * (xs - cx.view(b, 1, 1, 1)).pow(2)).sum(dim=(2, 3)).squeeze(1)
+        var_y = (w * (ys - cy.view(b, 1, 1, 1)).pow(2)).sum(dim=(2, 3)).squeeze(1)
+        std = torch.maximum(var_x, var_y).add(1e-4).sqrt()
+        # Uniform box of half-width s has std = s / sqrt(3) => s = sqrt(3)*std; 2.4*std gives tight margin
+        half_s = (2.4 * std).clamp(min=0.22, max=0.95)
+        return cx, cy, half_s
+
+    def _foveate_pooled_and_emb(
+        self,
+        images: torch.Tensor,
+        full_feat: torch.Tensor,
+        fg_prob_24: torch.Tensor,
+        cx: torch.Tensor,
+        cy: torch.Tensor,
+        half_s: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Differentiably crop & zoom into (cx, cy, half_s) -> 32x32 foveal patch -> (pooled, emb)."""
+        b = images.size(0)
+        theta = torch.zeros((b, 2, 3), device=images.device, dtype=images.dtype)
+        theta[:, 0, 0] = half_s
+        theta[:, 1, 1] = half_s
+        theta[:, 0, 2] = cx
+        theta[:, 1, 2] = cy
+        grid = F.affine_grid(theta, torch.Size((b, 3, 32, 32)), align_corners=False)
+
+        fovea_rgb = F.grid_sample(images, grid, mode="bilinear", padding_mode="zeros", align_corners=False)
+        fovea_feat = F.grid_sample(full_feat, grid, mode="bilinear", padding_mode="zeros", align_corners=False)
+        fovea_fg = F.grid_sample(fg_prob_24, grid, mode="bilinear", padding_mode="zeros", align_corners=False)
+
+        fg_gate = 0.05 + 0.95 * fovea_fg
+        x_vent = torch.cat([fovea_rgb * fg_gate, fovea_feat * fg_gate, fovea_fg], dim=1)
+        h = self.stage3(self.stage2(self.stage1(self.ventral_in(x_vent))))  # (B, 128, 8, 8)
+
+        # Centered foveal 2x2 quadrant grid + global average (exact top/bottom & left/right layout!)
+        p_global = h.mean(dim=(2, 3))
+        p_grid = F.adaptive_avg_pool2d(h, (2, 2)).reshape(b, -1)
+        pooled = torch.cat([p_global, p_grid], dim=-1)
+        emb = F.normalize(self.proj(pooled), dim=-1)
+        return pooled, emb
+
+    def _foveate_and_encode(
+        self,
+        images: torch.Tensor,
+        full_feat: torch.Tensor,
+        fg_prob_24: torch.Tensor,
+        cx: torch.Tensor,
+        cy: torch.Tensor,
+        half_s: torch.Tensor,
+    ) -> torch.Tensor:
+        _, emb = self._foveate_pooled_and_emb(images, full_feat, fg_prob_24, cx, cy, half_s)
+        return emb
 
     def encode_spatial(self, images: torch.Tensor) -> torch.Tensor:
-        fg_prob = torch.sigmoid(self._dorsal_fg_logits(images)).detach()
-        return self._encode_ventral(images, fg_prob)
+        return self.full_stem(images)
 
     def foreground_prob_map(self, images: torch.Tensor) -> torch.Tensor:
         """Per-cell foreground probability in (0, 1), shape (B, 1, 24, 24)."""
@@ -416,38 +490,16 @@ class EpisodicMemoryNet(LabModel):
         fg = self.foreground_prob_map(images).pow(2.0)
         return fg / (fg.sum(dim=(2, 3), keepdim=True) + 1e-6)
 
-    def _quadrant_pool(self, feat: torch.Tensor, weights: torch.Tensor) -> torch.Tensor:
-        """Translation-invariant object-centered global + 4-quadrant pooling (preserves 6 vs 9 layout)."""
-        _b, _c, fh, fw = feat.shape
-        ys = torch.linspace(0.5 / fh, 1.0 - 0.5 / fh, fh, device=feat.device).view(1, 1, fh, 1)
-        xs = torch.linspace(0.5 / fw, 1.0 - 0.5 / fw, fw, device=feat.device).view(1, 1, 1, fw)
-        cx = (weights * xs).sum(dim=(2, 3), keepdim=True)
-        cy = (weights * ys).sum(dim=(2, 3), keepdim=True)
-        top = torch.sigmoid((cy - ys) * 10.0)
-        bot = 1.0 - top
-        left = torch.sigmoid((cx - xs) * 10.0)
-        right = 1.0 - left
-
-        def _qpool(qmask: torch.Tensor) -> torch.Tensor:
-            qw = weights * qmask
-            qw = qw / (qw.sum(dim=(2, 3), keepdim=True) + 1e-6)
-            return (feat * qw).sum(dim=(2, 3))
-
-        p_all = (feat * weights).sum(dim=(2, 3))
-        return torch.cat(
-            [p_all, _qpool(top * left), _qpool(top * right), _qpool(bot * left), _qpool(bot * right)],
-            dim=-1,
-        )
-
-    def _encode_dual(self, images: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    def _encode_dual_full(self, images: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         fg_logits = self._dorsal_fg_logits(images)  # (B, 1, 24, 24)
         fg_prob = torch.sigmoid(fg_logits).detach()
-        h3 = self._encode_ventral(images, fg_prob)  # (B, 128, 12, 12)
-        fg_12 = F.interpolate(fg_prob, size=h3.shape[-2:], mode="area")
-        sharp_fg = fg_12.pow(2.0) + 1e-4
-        weights = sharp_fg / sharp_fg.sum(dim=(2, 3), keepdim=True)
-        pooled = self._quadrant_pool(h3, weights)
-        emb = F.normalize(self.proj(pooled), dim=-1)
+        full_feat = self.full_stem(images)  # (B, 32, 24, 24)
+        cx, cy, half_s = self._foveal_box_from_fg(fg_prob)
+        pooled, emb = self._foveate_pooled_and_emb(images, full_feat, fg_prob, cx, cy, half_s)
+        return pooled, emb, fg_logits
+
+    def _encode_dual(self, images: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        _, emb, fg_logits = self._encode_dual_full(images)
         return emb, fg_logits
 
     def encode_embedding(self, images: torch.Tensor) -> torch.Tensor:
@@ -514,30 +566,32 @@ class EpisodicMemoryNet(LabModel):
         all_labels = batch["all_concept_labels"]
         all_colors = batch["all_color_labels"]
 
-        embs, fg_logits = self._encode_dual(all_imgs)
+        pooled_all, embs, fg_logits = self._encode_dual_full(all_imgs)
         protos = F.normalize(self.concept_prototypes, dim=-1)
         scale = self.logit_scale.clamp(2.0, 25.0)
 
-        # Class-balanced CosFace margin loss: gives rare chain endpoints (4, 6, 7, 9) equal weight to 1..3
+        # Class-balanced CosFace margin loss + direct pull onto orthogonal prototypes (breaks glyph sub-cone!)
         cos_logits = torch.matmul(embs, protos.T)
         margin_logits = cos_logits.clone()
         row_idx = torch.arange(embs.size(0), device=embs.device)
-        margin_logits[row_idx, all_labels] = margin_logits[row_idx, all_labels] - 0.15
+        true_cos = cos_logits[row_idx, all_labels]
+        margin_logits[row_idx, all_labels] = true_cos - 0.20
         per_sample_ce = F.cross_entropy(margin_logits * scale, all_labels, reduction="none")
         counts = torch.bincount(all_labels, minlength=self.num_concepts).float().clamp(min=1.0)
         sample_w = 1.0 / counts[all_labels]
         sample_w = sample_w / sample_w.mean().clamp(min=1e-6)
-        loss_proto = (per_sample_ce * sample_w).mean()
+        loss_proto = (per_sample_ce * sample_w).mean() + 1.5 * ((1.0 - true_cos) * sample_w).mean()
 
-        loss_color = F.cross_entropy(self.color_head(embs), all_colors)
+        loss_color = F.cross_entropy(self.color_head(pooled_all), all_colors)
 
-        # Strong prototype orthogonality + hypersphere repulsion (drives avg_all_protos from 0.65 -> ~0.00!)
-        p_sim = torch.matmul(protos, protos.T)
-        p_eye = torch.eye(protos.size(0), device=protos.device, dtype=torch.bool)
-        loss_ortho = p_sim.masked_fill(p_eye, 0.0).clamp(min=0.0).pow(2).mean()
+        # Wang & Isola exponential hard-pair repulsion (breaks same-color sub-cones; protos are fixed orthogonal)
         diff_mask = all_labels.unsqueeze(0) != all_labels.unsqueeze(1)
         e_sim = torch.matmul(embs, embs.T)
-        loss_unif = e_sim[diff_mask].clamp(min=0.05).pow(2).mean() if bool(diff_mask.any()) else embs.sum() * 0.0
+        if bool(diff_mask.any()):
+            diff_sims = e_sim[diff_mask]
+            loss_unif = torch.log(torch.exp(5.0 * diff_sims).mean() + 1e-6) / 5.0
+        else:
+            loss_unif = embs.sum() * 0.0
 
         # Crisp BCE + Soft Dice foreground gating ONLY from mask-free self-discovered pseudo-fg (never target_mask!)
         loss_fg = embs.sum() * 0.0
@@ -601,8 +655,8 @@ class EpisodicMemoryNet(LabModel):
                 target_cids=ep_tcid,
                 mem_left_cids=mem_lcid,
                 mem_right_cids=mem_rcid,
-                drop_same_prob=0.25,
-                drop_both_prob=0.65,
+                drop_same_prob=0.15,
+                drop_both_prob=0.80,
             )
 
             logits, _ = self.episodic_head.forward_with_memory(
@@ -616,11 +670,10 @@ class EpisodicMemoryNet(LabModel):
             loss_episodic = F.cross_entropy(logits, ep_t)
 
         return (
-            1.5 * loss_proto
+            2.0 * loss_proto
             + 0.6 * loss_color
             + 1.0 * loss_fg
-            + 1.5 * loss_ortho
-            + 2.0 * loss_unif
+            + 2.5 * loss_unif
             + 2.0 * loss_episodic
         )
 
@@ -672,14 +725,14 @@ class EpisodicMemoryNet(LabModel):
         )
 
     def forward_mand(self, images: torch.Tensor) -> MandOutput:
-        emb = self.encode_embedding(images)
+        pooled, emb, _ = self._encode_dual_full(images)
         protos = self._effective_prototypes()
         scale = self.logit_scale.clamp(2.0, 25.0)
 
         mand_idx = torch.tensor(self.mand_concept_indices, device=images.device, dtype=torch.long)
         proto_logits = torch.matmul(emb, protos[mand_idx].T) * scale
 
-        color_logits_all = self.color_head(emb)
+        color_logits_all = self.color_head(pooled)
         color_idx = torch.tensor(self.mand_color_indices, device=images.device, dtype=torch.long)
         mand_color_logits = color_logits_all[:, color_idx]
         key_logits = 0.55 * proto_logits + 0.45 * mand_color_logits
@@ -699,9 +752,7 @@ class EpisodicMemoryNet(LabModel):
     def _track_center_and_embedding(self, frames: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         b, t, c, h, w = frames.shape
         flat_frames = frames.reshape(b * t, c, h, w)
-        # Pass unmasked neutral fg=1 for tracking spatial differences so moving objects are never clipped
-        ones_fg = torch.ones((b * t, 1, 24, 24), device=frames.device, dtype=frames.dtype)
-        feats = self._encode_ventral(flat_frames, ones_fg)
+        feats = self.full_stem(flat_frames)  # (B*T, 32, 24, 24)
         _, ch, fh, fw = feats.shape
         feats = feats.reshape(b, t, ch, fh, fw)
 
@@ -719,9 +770,13 @@ class EpisodicMemoryNet(LabModel):
         cy = (probs * grid_y.unsqueeze(0)).sum(dim=(1, 2))
         pred_center = torch.stack([cx, cy], dim=-1)
 
-        w_track = probs.unsqueeze(1)
-        pooled = self._quadrant_pool(last_feat, w_track)
-        tracked_emb = F.normalize(self.proj(pooled), dim=-1)
+        # Saccade the fovea directly onto the tracked moving target to reuse the exact Ventral encoder!
+        last_img = frames[:, -1]
+        fg_track = (probs / (probs.amax(dim=(1, 2), keepdim=True) + 1e-6)).unsqueeze(1).detach()
+        cx_norm = (2.0 * cx - 1.0).detach()
+        cy_norm = (2.0 * cy - 1.0).detach()
+        half_s = torch.full((b,), 0.36, device=frames.device, dtype=frames.dtype)
+        tracked_emb = self._foveate_and_encode(last_img, last_feat, fg_track, cx_norm, cy_norm, half_s)
         return pred_center, tracked_emb
 
     def forward_tracking(self, frames: torch.Tensor) -> TrackingOutput:
@@ -879,6 +934,24 @@ class EpisodicMemoryNet(LabModel):
             mem_r_list.append(t_embs)
             mem_lcid_list.extend(s_cids)
             mem_rcid_list.extend(t_cids)
+
+            # Also include deterministic mask-free background-swapped views in memory consolidation
+            # so episodic keys match unseen Tier 1 backgrounds as crisply as bubble_centers!
+            if discovery.bg_bank.size(0) > 0:
+                sp_fg, sp_ok = discover_via_bank_matching(s_imgs, discovery)
+                tp_fg, tp_ok = discover_via_bank_matching(t_imgs, discovery)
+                with torch.random.fork_rng(devices=[device] if device.type == "cuda" else []):
+                    torch.manual_seed(54321 + len(rel_eps))
+                    s_sw, _, _ = recompose_mask_free(
+                        s_imgs, sp_fg, sp_ok, discovery.bg_bank, swap_prob=1.0, allow_hflip=False, max_shift=2
+                    )
+                    t_sw, _, _ = recompose_mask_free(
+                        t_imgs, tp_fg, tp_ok, discovery.bg_bank, swap_prob=1.0, allow_hflip=False, max_shift=2
+                    )
+                mem_l_list.append(self.encode_embedding(s_sw))
+                mem_r_list.append(self.encode_embedding(t_sw))
+                mem_lcid_list.extend(s_cids)
+                mem_rcid_list.extend(t_cids)
 
         if mem_l_list:
             con_l, con_r, con_lc, con_rc = self._consolidate_directed_memory(
