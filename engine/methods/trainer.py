@@ -890,11 +890,17 @@ def _train_mask_free_episodic(
             else:
                 color_valid_mask = torch.ones(all_imgs.size(0), device=dev, dtype=torch.bool)
 
+            # MixStyle mask: enable feature-level style mixing on all shape/object tasks, NEVER on Mand locks!
+            mix_valid_mask = torch.ones(all_imgs.size(0), device=dev, dtype=torch.bool)
+            mand_row_start = t_in.size(0) + list_t_imgs.size(0)
+            mix_valid_mask[mand_row_start : mand_row_start + m_in.size(0)] = False
+
             aux_batch: dict[str, torch.Tensor] = {
                 "all_concept_imgs": all_imgs,
                 "all_concept_labels": all_labels,
                 "all_color_labels": all_colors,
                 "color_valid_mask": color_valid_mask,
+                "mix_valid_mask": mix_valid_mask,
                 "self_fg_maps": all_self_fg,
                 "self_fg_valid": all_self_valid,
                 "ep_samples": eps_in,

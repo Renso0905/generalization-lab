@@ -63,6 +63,15 @@ def test_episodic_head_initializes_without_hardcoded_symmetry_or_transitivity() 
         assert float(w1.item()) > 5.0 * float(w2.item())
     # Starts context-blind (|C_rel| < 0.01 everywhere: contextual control must emerge from data!)
     assert float(head.effective_ctx_compat().abs().max().item()) < 0.01
+    # Verify MixStyle is strictly a no-op in eval() and respects mix_mask=False (Mand color protection!)
+    x = torch.randn(4, 16, 8, 8)
+    model.eval()
+    out_eval, mixed_eval = model.mixstyle_1(x)
+    assert torch.equal(out_eval, x) and not bool(mixed_eval.any())
+    model.train()
+    mask_mand = torch.tensor([False, False, True, True])
+    out_tr, mixed_tr = model.mixstyle_1(x, mix_mask=mask_mand)
+    assert torch.equal(out_tr[:2], x[:2]) and not bool(mixed_tr[:2].any())
 
 
 def test_mask_free_episodic_recipe_is_strictly_mask_independent() -> None:
@@ -124,6 +133,11 @@ def test_episodic_memory_full_lab_contract_and_hop_traces() -> None:
         len(train_bundle.tact) + len(train_bundle.listener) + len(train_bundle.mand) + expected_equiv_pairs
     )
     assert int(model.episodic_head.mem_count.item()) == expected_total_slots
+    # Verify 640-D visual subspace residual basis and 3x3 local part bank were calibrated
+    assert bool(model.subspace_active.item())
+    assert int(model.subspace_rank.item()) > 0
+    assert int(model.vis_bank_count.item()) > 0
+    assert model.part_bank.shape[1:] == (9, model.part_dim)
 
     # Verify hop traces are valid probability distributions & expose learned C_rel matrices
     comb_ep = suites.tier1_combinatorial[0]
