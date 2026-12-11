@@ -37,6 +37,11 @@ def main(argv: list[str] | None = None) -> int:
     )
     run_p.add_argument("--device", default="auto", help="PyTorch device: auto, cpu, or cuda.")
     run_p.add_argument("--seed", type=int, default=42, help="Random seed.")
+    run_p.add_argument(
+        "--contenders",
+        default=None,
+        help="Optional comma-separated model:method pairs (e.g. episodic_memory:mask_free_episodic).",
+    )
 
     inspect_p = sub.add_parser("inspect-assets", help="Validate a local curated image folder and print its manifest.")
     inspect_p.add_argument("--assets-dir", required=True, help="Local image directory to inspect.")
@@ -73,7 +78,20 @@ def main(argv: list[str] | None = None) -> int:
             eval_episodes_per_split=args.eval_episodes,
             epochs=max(ep_tuple),
         )
-        payload = run_benchmark_suite(cfg, contenders=DEFAULT_CONTENDERS, run_id=args.run_id)
+        contender_spec = DEFAULT_CONTENDERS
+        if args.contenders:
+            parsed: list[tuple[str, str]] = []
+            for item in args.contenders.split(","):
+                item = item.strip()
+                if not item:
+                    continue
+                if ":" not in item:
+                    raise ValueError(f"Invalid contender '{item}'. Expected 'model_name:method_name'.")
+                m_name, meth_name = item.split(":", 1)
+                parsed.append((m_name.strip(), meth_name.strip()))
+            if parsed:
+                contender_spec = tuple(parsed)
+        payload = run_benchmark_suite(cfg, contenders=contender_spec, run_id=args.run_id)
         contenders = payload["contenders"]
         assert isinstance(contenders, list)
         print(f"\nRun complete: {payload['run_id']} on {payload['device']} (assets: {payload['assets_source']})")

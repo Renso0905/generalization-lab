@@ -9,11 +9,13 @@ from engine.models.base import (
     TrackingOutput,
 )
 from engine.models.baseline_cnn import BaselineCNN
+from engine.models.episodic_memory import EpisodicMemoryNet
 from engine.models.unified_proto import UnifiedProtoNet
 
 MODEL_REGISTRY: dict[str, type[LabModel]] = {
     "baseline_cnn": BaselineCNN,
     "unified_proto": UnifiedProtoNet,
+    "episodic_memory": EpisodicMemoryNet,
 }
 
 
@@ -32,6 +34,7 @@ __all__ = [
     "MatchingOutput",
     "BaselineCNN",
     "UnifiedProtoNet",
+    "EpisodicMemoryNet",
     "MODEL_REGISTRY",
     "build_model",
 ]
