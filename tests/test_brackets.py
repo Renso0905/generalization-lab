@@ -21,12 +21,17 @@ def _make_report(
     k_shots: int = 2,
     train_steps: int = 15,
     clean: float = 0.90,
-    tier1: float = 0.72,
-    tier2: float = 0.76,
+    tier1: float = 0.85,
+    tier2: float = 0.85,
     tier3: float = 0.70,
     focus: float = 0.35,
     params: int = 80_000,
+    tier1_by_task: dict[str, float] | None = None,
+    tier2_by_task: dict[str, float] | None = None,
 ) -> ContenderReport:
+    tasks = ("tact", "listener", "mand", "tracking", "matching", "mutual", "combinatorial")
+    t1_map = {t: tier1 for t in tasks} if tier1_by_task is None else tier1_by_task
+    t2_map = {t: tier2 for t in tasks} if tier2_by_task is None else tier2_by_task
     return ContenderReport(
         contender_id=contender_id,
         model_name=model_name,
@@ -45,21 +50,26 @@ def _make_report(
         tier3_macro=tier3,
         mean_focus_score=focus,
         mand_lock_focus_score=focus * 0.8,
-        clean_by_task={},
-        tier1_by_task={},
-        tier2_by_task={},
+        clean_by_task={t: clean for t in tasks},
+        tier1_by_task=t1_map,
+        tier2_by_task=t2_map,
         tier3_by_transfer={},
         heatmaps=[],
     )
 
 
-def test_default_brackets_json_loads_3_dual_cap_classes_with_shared_bar() -> None:
+def test_default_brackets_json_loads_3_dual_cap_classes_with_per_task_80_bar() -> None:
     root_cfg = Path(__file__).resolve().parent.parent / "brackets.json"
     brackets = load_brackets(root_cfg)
     assert [b.id for b in brackets] == ["lightweight", "middleweight", "heavyweight"]
     assert [b.max_k_shots for b in brackets] == [2, 5, 10]
     assert [b.max_epochs for b in brackets] == [15, 35, 70]
     assert len({b.gates for b in brackets}) == 1
+    assert brackets[0].gates.min_tier1 == pytest.approx(0.80)
+    assert brackets[0].gates.tier1_scope == "per_task"
+    assert brackets[0].gates.min_tier2 == pytest.approx(0.80)
+    assert brackets[0].gates.tier2_scope == "per_task"
+    assert brackets[0].gates.min_tier3 == pytest.approx(0.65)
 
 
 def test_parse_brackets_rejects_invalid_thresholds_and_duplicates() -> None:
@@ -105,7 +115,7 @@ def test_bracket_pass_fail_gates_and_winner_selection() -> None:
     lightweight = DEFAULT_BRACKETS[0]  # max_k_shots=2, max_epochs=15
 
     winner = _make_report(
-        "unified__k2__e15", k_shots=2, train_steps=15, clean=0.88, tier1=0.68, tier2=0.72, tier3=0.68, focus=0.28
+        "unified__k2__e15", k_shots=2, train_steps=15, clean=0.92, tier1=0.84, tier2=0.82, tier3=0.68, focus=0.28
     )
     low_focus = _make_report(
         "cnn__k2__e15",
@@ -113,9 +123,9 @@ def test_bracket_pass_fail_gates_and_winner_selection() -> None:
         method_name="aug_wd",
         k_shots=2,
         train_steps=15,
-        clean=0.85,
-        tier1=0.66,
-        tier2=0.70,
+        clean=0.90,
+        tier1=0.82,
+        tier2=0.82,
         tier3=0.66,
         focus=0.05,
     )
@@ -124,6 +134,8 @@ def test_bracket_pass_fail_gates_and_winner_selection() -> None:
     f_verdict = evaluate_contender_in_bracket(low_focus, lightweight)
     assert w_verdict.status == "PASS"
     assert w_verdict.gates_passed == 5
+    assert w_verdict.gate_results[0].tasks_passed == 7
+    assert w_verdict.gate_results[0].tasks_total == 7
     assert f_verdict.status == "FAIL"
     assert f_verdict.gates_passed == 4
 
@@ -131,6 +143,74 @@ def test_bracket_pass_fail_gates_and_winner_selection() -> None:
     assert standings[0].winner_contender_id == "unified__k2__e15"
     assert standings[0].passed_count == 1
     assert standings[0].eligible_count == 2
+
+
+def test_per_task_tier1_and_tier2_gates_reject_single_weak_task_and_empty_maps() -> None:
+    heavyweight = DEFAULT_BRACKETS[2]
+    # High overall averages (>85%), but ONE task fails 80% in Tier 1 and ONE fails in Tier 2
+    skewed = _make_report(
+        "unified__k10__e70",
+        k_shots=10,
+        train_steps=70,
+        clean=0.95,
+        tier1=0.88,
+        tier2=0.87,
+        tier3=0.72,
+        focus=0.35,
+        tier1_by_task={
+            "tact": 0.45,
+            "listener": 0.95,
+            "mand": 0.95,
+            "tracking": 1.0,
+            "matching": 0.95,
+            "mutual": 0.92,
+            "combinatorial": 0.92,
+        },
+        tier2_by_task={
+            "tact": 0.90,
+            "listener": 1.0,
+            "mand": 0.90,
+            "tracking": 0.90,
+            "matching": 0.90,
+            "mutual": 0.90,
+            "combinatorial": 0.60,
+        },
+    )
+    verdict = evaluate_contender_in_bracket(skewed, heavyweight)
+    assert verdict.status == "FAIL"
+    t1_gate = verdict.gate_results[0]
+    t2_gate = verdict.gate_results[1]
+    assert t1_gate.passed is False
+    assert t1_gate.actual == pytest.approx(0.45)
+    assert t1_gate.tasks_passed == 6 and t1_gate.tasks_total == 7
+    assert t1_gate.detail is not None and "tact" in t1_gate.detail
+    assert t2_gate.passed is False
+    assert t2_gate.actual == pytest.approx(0.60)
+    assert t2_gate.tasks_passed == 6 and t2_gate.tasks_total == 7
+    assert t2_gate.detail is not None and "combinatorial" in t2_gate.detail
+
+    # Missing per-task maps must fail (never fall back to macro and falsely pass)
+    missing = _make_report(
+        "missing__k10__e70",
+        k_shots=10,
+        train_steps=70,
+        tier1=0.95,
+        tier2=0.95,
+        tier3=0.80,
+        focus=0.50,
+        tier1_by_task={},
+        tier2_by_task={},
+    )
+    m_verdict = evaluate_contender_in_bracket(missing, heavyweight)
+    assert m_verdict.status == "FAIL"
+    assert m_verdict.gate_results[0].passed is False
+    assert m_verdict.gate_results[1].passed is False
+
+
+def test_default_eval_episodes_is_40() -> None:
+    from engine.config import LabConfig
+
+    assert LabConfig().eval_episodes_per_split == 40
 
 
 def test_bracket_stays_unclaimed_when_no_model_passes_all_gates() -> None:

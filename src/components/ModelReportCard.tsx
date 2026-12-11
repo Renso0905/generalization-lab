@@ -31,6 +31,12 @@ function barTone(value: number): string {
   return 'danger';
 }
 
+function masteryBadgeClass(score: number): string {
+  if (score >= 0.8) return 'clean';
+  if (score >= 0.5) return 'moderate';
+  return 'high-cheat';
+}
+
 function metricValueForCell(cell: ContenderReport, metric: GridMetric): number | null {
   if (metric === 'probe') return generalizationProbeRate(cell);
   if (metric === 'tier2') return cell.tier2_abstention_acc;
@@ -221,8 +227,16 @@ export function ModelReportCard({
                     {formatGeneralizationShift(r.drop)}
                   </span>
                 </td>
-                <td className="num">{formatPercent(r.tier1)}</td>
-                <td className="num">{formatPercent(r.tier2)}</td>
+                <td className="num">
+                  <span className={`gap-badge ${masteryBadgeClass(r.tier1)}`}>
+                    {formatPercent(r.tier1)}
+                  </span>
+                </td>
+                <td className="num">
+                  <span className={`gap-badge ${masteryBadgeClass(r.tier2)}`}>
+                    {formatPercent(r.tier2)}
+                  </span>
+                </td>
                 <td className="num">{r.focus !== null ? formatPercent(r.focus) : '—'}</td>
               </tr>
             ))}
@@ -241,8 +255,16 @@ export function ModelReportCard({
                         {formatGeneralizationShift(r.drop)}
                       </span>
                     </td>
-                    <td className="num">{formatPercent(r.tier1)}</td>
-                    <td className="num">{formatPercent(r.tier2)}</td>
+                    <td className="num">
+                      <span className={`gap-badge ${masteryBadgeClass(r.tier1)}`}>
+                        {formatPercent(r.tier1)}
+                      </span>
+                    </td>
+                    <td className="num">
+                      <span className={`gap-badge ${masteryBadgeClass(r.tier2)}`}>
+                        {formatPercent(r.tier2)}
+                      </span>
+                    </td>
                     <td className="num">{r.focus !== null ? formatPercent(r.focus) : '—'}</td>
                   </tr>
                 ))}

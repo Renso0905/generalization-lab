@@ -20,6 +20,8 @@ class BracketGates:
     min_tier3: float
     min_focus: float
     max_gap: float
+    tier1_scope: str = "per_task"  # "per_task" | "overall"
+    tier2_scope: str = "per_task"  # "per_task" | "overall"
 
 
 @dataclass(frozen=True)
@@ -46,6 +48,9 @@ class GateResult:
     comparator: str  # ">=" or "<="
     passed: bool
     margin: float  # positive means cleared threshold, negative means missed
+    detail: str | None = None
+    tasks_passed: int | None = None
+    tasks_total: int | None = None
 
 
 @dataclass(frozen=True)
@@ -94,18 +99,23 @@ class BracketStandings:
 
 
 DEFAULT_GATES = BracketGates(
-    min_tier1=0.65,
-    min_tier2=0.65,
+    min_tier1=0.80,
+    min_tier2=0.80,
     min_tier3=0.65,
     min_focus=0.20,
     max_gap=0.30,
+    tier1_scope="per_task",
+    tier2_scope="per_task",
 )
 
 DEFAULT_BRACKETS: tuple[BracketSpec, ...] = (
     BracketSpec(
         id="lightweight",
         name="Lightweight",
-        description="Pass the full mastery exam using at most 2 examples per concept and 15 training epochs.",
+        description=(
+            "Pass the full mastery exam (every task >= 80% on Tier 1 and Tier 2) "
+            "using at most 2 examples per concept and 15 training epochs."
+        ),
         max_k_shots=2,
         max_epochs=15,
         gates=DEFAULT_GATES,
@@ -113,7 +123,10 @@ DEFAULT_BRACKETS: tuple[BracketSpec, ...] = (
     BracketSpec(
         id="middleweight",
         name="Middleweight",
-        description="Pass the full mastery exam using at most 5 examples per concept and 35 training epochs.",
+        description=(
+            "Pass the full mastery exam (every task >= 80% on Tier 1 and Tier 2) "
+            "using at most 5 examples per concept and 35 training epochs."
+        ),
         max_k_shots=5,
         max_epochs=35,
         gates=DEFAULT_GATES,
@@ -121,7 +134,10 @@ DEFAULT_BRACKETS: tuple[BracketSpec, ...] = (
     BracketSpec(
         id="heavyweight",
         name="Heavyweight",
-        description="Pass the full mastery exam using at most 10 examples per concept and 70 training epochs.",
+        description=(
+            "Pass the full mastery exam (every task >= 80% on Tier 1 and Tier 2) "
+            "using at most 10 examples per concept and 70 training epochs."
+        ),
         max_k_shots=10,
         max_epochs=70,
         gates=DEFAULT_GATES,
@@ -136,6 +152,14 @@ def _validate_unit_float(value: Any, field_name: str) -> float:
     if not (0.0 <= fval <= 1.0):
         raise ValueError(f"Bracket gate '{field_name}' must be in [0.0, 1.0], got {fval}.")
     return fval
+
+
+def _validate_gate_scope(value: Any, field_name: str, default: str = "per_task") -> str:
+    if value is None:
+        return default
+    if value not in {"per_task", "overall"}:
+        raise ValueError(f"Bracket gate '{field_name}' must be 'per_task' or 'overall', got {value!r}.")
+    return str(value)
 
 
 def parse_brackets_json(raw_text: str) -> tuple[BracketSpec, ...]:
@@ -183,6 +207,8 @@ def parse_brackets_json(raw_text: str) -> tuple[BracketSpec, ...]:
             min_tier3=_validate_unit_float(gates_raw.get("min_tier3"), f"{bid}.gates.min_tier3"),
             min_focus=_validate_unit_float(gates_raw.get("min_focus"), f"{bid}.gates.min_focus"),
             max_gap=_validate_unit_float(gates_raw.get("max_gap"), f"{bid}.gates.max_gap"),
+            tier1_scope=_validate_gate_scope(gates_raw.get("tier1_scope"), f"{bid}.gates.tier1_scope"),
+            tier2_scope=_validate_gate_scope(gates_raw.get("tier2_scope"), f"{bid}.gates.tier2_scope"),
         )
         parsed.append(
             BracketSpec(
@@ -221,6 +247,59 @@ def composite_generalization_score(report: ContenderReport) -> float:
     )
 
 
+def _evaluate_tier_gate(
+    gate_id: str,
+    label_base: str,
+    by_task: dict[str, float],
+    macro_value: float,
+    threshold: float,
+    scope: str,
+) -> GateResult:
+    """Evaluate a tier gate either across every task individually ('per_task') or on overall macro ('overall')."""
+    if scope == "per_task":
+        if not by_task:
+            return GateResult(
+                gate_id=gate_id,
+                label=f"{label_base} (Every Task)",
+                actual=0.0,
+                threshold=threshold,
+                comparator=">=",
+                passed=False,
+                margin=round(0.0 - threshold, 4),
+                detail="No per-task scores available",
+                tasks_passed=0,
+                tasks_total=0,
+            )
+        weakest_task, weakest_val = min(by_task.items(), key=lambda kv: (kv[1], kv[0]))
+        tasks_passed = sum(1 for v in by_task.values() if v >= threshold)
+        tasks_total = len(by_task)
+        return GateResult(
+            gate_id=gate_id,
+            label=f"{label_base} (Every Task)",
+            actual=round(weakest_val, 4),
+            threshold=threshold,
+            comparator=">=",
+            passed=weakest_val >= threshold,
+            margin=round(weakest_val - threshold, 4),
+            detail=(
+                f"{tasks_passed}/{tasks_total} tasks >= {threshold * 100:.0f}% "
+                f"(weakest: {weakest_task} {weakest_val * 100:.1f}%)"
+            ),
+            tasks_passed=tasks_passed,
+            tasks_total=tasks_total,
+        )
+
+    return GateResult(
+        gate_id=gate_id,
+        label=label_base,
+        actual=round(macro_value, 4),
+        threshold=threshold,
+        comparator=">=",
+        passed=macro_value >= threshold,
+        margin=round(macro_value - threshold, 4),
+    )
+
+
 def evaluate_contender_in_bracket(report: ContenderReport, bracket: BracketSpec) -> BracketEntry:
     """Check eligibility and evaluate all pass/fail generalization gates for one contender."""
     disqual_reasons: list[str] = []
@@ -234,23 +313,21 @@ def evaluate_contender_in_bracket(report: ContenderReport, bracket: BracketSpec)
     eligible = len(disqual_reasons) == 0
     g = bracket.gates
     gate_results = (
-        GateResult(
+        _evaluate_tier_gate(
             gate_id="tier1",
-            label="Tier 1 Anti-Cheat",
-            actual=round(report.tier1_macro, 4),
+            label_base="Tier 1 Anti-Cheat",
+            by_task=report.tier1_by_task,
+            macro_value=report.tier1_macro,
             threshold=g.min_tier1,
-            comparator=">=",
-            passed=report.tier1_macro >= g.min_tier1,
-            margin=round(report.tier1_macro - g.min_tier1, 4),
+            scope=g.tier1_scope,
         ),
-        GateResult(
+        _evaluate_tier_gate(
             gate_id="tier2",
-            label="Tier 2 Novelty",
-            actual=round(report.tier2_abstention_acc, 4),
+            label_base="Tier 2 Novelty",
+            by_task=report.tier2_by_task,
+            macro_value=report.tier2_abstention_acc,
             threshold=g.min_tier2,
-            comparator=">=",
-            passed=report.tier2_abstention_acc >= g.min_tier2,
-            margin=round(report.tier2_abstention_acc - g.min_tier2, 4),
+            scope=g.tier2_scope,
         ),
         GateResult(
             gate_id="tier3",
@@ -272,7 +349,7 @@ def evaluate_contender_in_bracket(report: ContenderReport, bracket: BracketSpec)
         ),
         GateResult(
             gate_id="gap",
-            label="Generalization Gap",
+            label="Generalization Drop",
             actual=round(report.generalization_gap, 4),
             threshold=g.max_gap,
             comparator="<=",

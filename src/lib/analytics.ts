@@ -10,8 +10,10 @@ import type {
 } from './types';
 
 const SHARED_MASTERY_GATES = {
-  min_tier1: 0.65,
-  min_tier2: 0.65,
+  min_tier1: 0.8,
+  tier1_scope: 'per_task' as const,
+  min_tier2: 0.8,
+  tier2_scope: 'per_task' as const,
   min_tier3: 0.65,
   min_focus: 0.2,
   max_gap: 0.3,
@@ -21,7 +23,8 @@ export const DEFAULT_BRACKETS: BracketSpec[] = [
   {
     id: 'lightweight',
     name: 'Lightweight',
-    description: 'Pass the full mastery exam using at most 2 examples per concept and 15 training epochs.',
+    description:
+      'Pass the full mastery exam (every task >= 80% on Tier 1 and Tier 2) using at most 2 examples per concept and 15 training epochs.',
     max_k_shots: 2,
     max_epochs: 15,
     gates: SHARED_MASTERY_GATES,
@@ -29,7 +32,8 @@ export const DEFAULT_BRACKETS: BracketSpec[] = [
   {
     id: 'middleweight',
     name: 'Middleweight',
-    description: 'Pass the full mastery exam using at most 5 examples per concept and 35 training epochs.',
+    description:
+      'Pass the full mastery exam (every task >= 80% on Tier 1 and Tier 2) using at most 5 examples per concept and 35 training epochs.',
     max_k_shots: 5,
     max_epochs: 35,
     gates: SHARED_MASTERY_GATES,
@@ -37,7 +41,8 @@ export const DEFAULT_BRACKETS: BracketSpec[] = [
   {
     id: 'heavyweight',
     name: 'Heavyweight',
-    description: 'Pass the full mastery exam using at most 10 examples per concept and 70 training epochs.',
+    description:
+      'Pass the full mastery exam (every task >= 80% on Tier 1 and Tier 2) using at most 10 examples per concept and 70 training epochs.',
     max_k_shots: 10,
     max_epochs: 70,
     gates: SHARED_MASTERY_GATES,
@@ -174,6 +179,59 @@ export function minShotsToPass(
   return null;
 }
 
+function evaluateTierGate(
+  gateId: 'tier1' | 'tier2',
+  labelBase: string,
+  byTask: Record<string, number> | undefined,
+  macroValue: number,
+  threshold: number,
+  scope: string = 'per_task',
+): BracketGateResult {
+  if (scope === 'per_task') {
+    const entries = Object.entries(byTask ?? {});
+    if (entries.length === 0) {
+      return {
+        gate_id: gateId,
+        label: `${labelBase} (Every Task)`,
+        actual: 0,
+        threshold,
+        comparator: '>=',
+        passed: false,
+        margin: Number((0 - threshold).toFixed(4)),
+        detail: 'No per-task scores available',
+        tasks_passed: 0,
+        tasks_total: 0,
+      };
+    }
+    entries.sort((a, b) => (a[1] !== b[1] ? a[1] - b[1] : a[0].localeCompare(b[0])));
+    const [weakestTask, weakestVal] = entries[0];
+    const tasksPassed = entries.filter(([, v]) => v >= threshold).length;
+    const tasksTotal = entries.length;
+    return {
+      gate_id: gateId,
+      label: `${labelBase} (Every Task)`,
+      actual: Number(weakestVal.toFixed(4)),
+      threshold,
+      comparator: '>=',
+      passed: weakestVal >= threshold,
+      margin: Number((weakestVal - threshold).toFixed(4)),
+      detail: `${tasksPassed}/${tasksTotal} tasks >= ${Math.round(threshold * 100)}% (weakest: ${weakestTask} ${(weakestVal * 100).toFixed(1)}%)`,
+      tasks_passed: tasksPassed,
+      tasks_total: tasksTotal,
+    };
+  }
+
+  return {
+    gate_id: gateId,
+    label: labelBase,
+    actual: macroValue,
+    threshold,
+    comparator: '>=',
+    passed: macroValue >= threshold,
+    margin: Number((macroValue - threshold).toFixed(4)),
+  };
+}
+
 export function evaluateContenderInBracket(
   row: ContenderReport,
   bracket: BracketSpec,
@@ -192,24 +250,22 @@ export function evaluateContenderInBracket(
   const eligible = reasons.length === 0;
   const g = bracket.gates;
   const gateResults: BracketGateResult[] = [
-    {
-      gate_id: 'tier1',
-      label: 'Tier 1 Anti-Cheat',
-      actual: row.tier1_macro,
-      threshold: g.min_tier1,
-      comparator: '>=',
-      passed: row.tier1_macro >= g.min_tier1,
-      margin: Number((row.tier1_macro - g.min_tier1).toFixed(4)),
-    },
-    {
-      gate_id: 'tier2',
-      label: 'Tier 2 Novelty',
-      actual: row.tier2_abstention_acc,
-      threshold: g.min_tier2,
-      comparator: '>=',
-      passed: row.tier2_abstention_acc >= g.min_tier2,
-      margin: Number((row.tier2_abstention_acc - g.min_tier2).toFixed(4)),
-    },
+    evaluateTierGate(
+      'tier1',
+      'Tier 1 Anti-Cheat',
+      row.tier1_by_task,
+      row.tier1_macro,
+      g.min_tier1,
+      g.tier1_scope ?? 'per_task',
+    ),
+    evaluateTierGate(
+      'tier2',
+      'Tier 2 Novelty',
+      row.tier2_by_task,
+      row.tier2_abstention_acc,
+      g.min_tier2,
+      g.tier2_scope ?? 'per_task',
+    ),
     {
       gate_id: 'tier3',
       label: 'Tier 3 Transfer',

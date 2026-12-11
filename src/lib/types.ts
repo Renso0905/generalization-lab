@@ -44,6 +44,8 @@ export interface BracketGates {
   min_tier3: number;
   min_focus: number;
   max_gap: number;
+  tier1_scope?: 'per_task' | 'overall' | string;
+  tier2_scope?: 'per_task' | 'overall' | string;
 }
 
 export interface BracketSpec {
@@ -64,6 +66,9 @@ export interface BracketGateResult {
   comparator: '>=' | '<=' | string;
   passed: boolean;
   margin: number;
+  detail?: string | null;
+  tasks_passed?: number | null;
+  tasks_total?: number | null;
 }
 
 export interface BracketEntry {
@@ -100,6 +105,7 @@ export interface RunSummary {
   k_shots: number[];
   epoch_checkpoints?: number[];
   epochs: number;
+  eval_episodes_per_split?: number;
   contenders: ContenderReport[];
   brackets?: BracketStandings[];
 }
