@@ -275,3 +275,60 @@ export function formatGateMargin(gate: BracketGateResult): string {
   const pct = (gate.margin * 100).toFixed(1);
   return gate.margin >= 0 ? `+${pct}%` : `${pct}%`;
 }
+
+export interface TaskPhaseRow {
+  taskId: string;
+  taskLabel: string;
+  clean: number;
+  tier1: number;
+  drop: number;
+  tier2: number;
+  focus: number | null;
+}
+
+const TASK_LABELS: Array<[string, string]> = [
+  ['tact', '1. Tact (Objects)'],
+  ['listener', '2. Listener (Animals)'],
+  ['mand', '3. Mand (Door & Locks)'],
+  ['tracking', '4. Tracking (Shapes)'],
+  ['matching', '5. Matching (Vehicles)'],
+];
+
+export const TRANSFER_LABELS: Record<string, string> = {
+  'tact->matching': 'Tact → Matching (match everyday objects)',
+  'tact->listener': 'Tact → Listener (find everyday objects by name)',
+  'listener->tact': 'Listener → Tact (name animals from Listener)',
+  'any->tracking': 'Any Object → Tracking (track unseen objects/animals)',
+  'cross->mand': 'Cross-Task → Mand (use learned color/shape on a door lock)',
+};
+
+export function buildModelTaskMatrix(row: ContenderReport): TaskPhaseRow[] {
+  const focusByTask = new Map<string, number[]>();
+  for (const hm of row.heatmaps) {
+    const arr = focusByTask.get(hm.task) ?? [];
+    arr.push(hm.focus_score);
+    focusByTask.set(hm.task, arr);
+  }
+
+  return TASK_LABELS.map(([taskId, taskLabel]) => {
+    const clean = row.clean_by_task[taskId] ?? 0;
+    const tier1 = row.tier1_by_task[taskId] ?? 0;
+    const tier2 = row.tier2_by_task[taskId] ?? 0;
+    const hmScores = focusByTask.get(taskId);
+    let focus: number | null = null;
+    if (hmScores && hmScores.length > 0) {
+      focus = hmScores.reduce((acc, v) => acc + v, 0) / hmScores.length;
+    } else if (taskId === 'mand') {
+      focus = row.mand_lock_focus_score;
+    }
+    return {
+      taskId,
+      taskLabel,
+      clean,
+      tier1,
+      drop: Number((clean - tier1).toFixed(4)),
+      tier2,
+      focus,
+    };
+  });
+}

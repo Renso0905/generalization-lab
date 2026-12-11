@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 
 import {
   buildLearningCurves,
+  buildModelTaskMatrix,
   compositeGeneralizationScore,
   contendersAtKShot,
   DEFAULT_BRACKETS,
@@ -97,5 +98,17 @@ describe('Generalization Lab analytics', () => {
     expect(heavyweight.winner_contender_id).toBe('unified_proto__supcon_focus__k10');
     const firstGate = heavyweight.entries[0].gate_results[0];
     expect(formatGateMargin(firstGate)).toMatch(/^\+/);
+  });
+
+  it('builds a complete 5-task phase matrix for any single contender', () => {
+    const k10Row = SAMPLE_RUN_SUMMARY.contenders.find(
+      (c) => c.contender_id === 'unified_proto__supcon_focus__k10',
+    )!;
+    const matrix = buildModelTaskMatrix(k10Row);
+    expect(matrix.length).toBe(5);
+    expect(matrix[0].taskId).toBe('tact');
+    expect(matrix[2].taskId).toBe('mand');
+    expect(matrix[2].focus).toBe(k10Row.mand_lock_focus_score);
+    expect(matrix[0].drop).toBeCloseTo(matrix[0].clean - matrix[0].tier1, 4);
   });
 });
