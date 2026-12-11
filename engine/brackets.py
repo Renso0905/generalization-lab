@@ -103,31 +103,27 @@ DEFAULT_GATES = BracketGates(
 
 DEFAULT_BRACKETS: tuple[BracketSpec, ...] = (
     BracketSpec(
-        id="flyweight",
-        name="Flyweight (1-Shot)",
-        description="Pass the full mastery exam using at most 1 training example per concept.",
-        max_k_shots=1,
-        gates=DEFAULT_GATES,
-    ),
-    BracketSpec(
         id="lightweight",
-        name="Lightweight (2-Shot)",
-        description="Pass the full mastery exam using at most 2 training examples per concept.",
+        name="Lightweight",
+        description="Pass the full mastery exam using at most 2 examples per concept and 15 training epochs.",
         max_k_shots=2,
+        max_epochs=15,
         gates=DEFAULT_GATES,
     ),
     BracketSpec(
         id="middleweight",
-        name="Middleweight (5-Shot)",
-        description="Pass the full mastery exam using at most 5 training examples per concept.",
+        name="Middleweight",
+        description="Pass the full mastery exam using at most 5 examples per concept and 35 training epochs.",
         max_k_shots=5,
+        max_epochs=35,
         gates=DEFAULT_GATES,
     ),
     BracketSpec(
         id="heavyweight",
-        name="Heavyweight (10-Shot)",
-        description="Pass the full mastery exam using at most 10 training examples per concept.",
+        name="Heavyweight",
+        description="Pass the full mastery exam using at most 10 examples per concept and 70 training epochs.",
         max_k_shots=10,
+        max_epochs=70,
         gates=DEFAULT_GATES,
     ),
 )

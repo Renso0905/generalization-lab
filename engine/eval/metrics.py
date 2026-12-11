@@ -1,4 +1,4 @@
-"""Comprehensive evaluator for Clean, Tier 1, Tier 2, Tier 3, Focus Score, and Efficiency."""
+"""Comprehensive evaluator for Tasks 1-7 across Clean, Tier 1, Tier 2, Tier 3, Focus Score, and Efficiency."""
 
 from __future__ import annotations
 
@@ -23,6 +23,7 @@ from engine.tasks.base import (
     ListenerEpisode,
     MandEpisode,
     MatchingEpisode,
+    RelationalEpisode,
     TactEpisode,
     TrackingEpisode,
 )
@@ -32,7 +33,7 @@ TRACKING_PASS_DIST = 0.16  # Normalized L2 distance threshold (~15px on 96x96 fr
 
 @dataclass(frozen=True)
 class ContenderReport:
-    """Serializable benchmark report for one (model, method, k_shots) contender."""
+    """Serializable benchmark report for one (model, method, k_shots, epochs) checkpoint."""
 
     contender_id: str
     model_name: str
@@ -181,10 +182,42 @@ def _eval_matching(
 
 
 @torch.no_grad()
+def _eval_relational(
+    model: LabModel,
+    eps: tuple[RelationalEpisode, ...],
+    task_name: str,
+    device: torch.device,
+) -> tuple[float, int, int, list[float], list[bool]]:
+    if not eps:
+        return 0.0, 0, 0, [], []
+    samples = torch.stack([e.sample for e in eps]).to(device)
+    choices = torch.stack([e.choices for e in eps]).to(device)
+    out = (
+        model.forward_mutual(samples, choices)
+        if task_name == "mutual"
+        else model.forward_combinatorial(samples, choices)
+    )
+    preds = out.predicted_choice.cpu().tolist()
+    novs = out.novelty_score.cpu().tolist()
+    unks = out.is_unknown.cpu().tolist()
+
+    correct = 0
+    errors = 0
+    trap_hits = 0
+    for e, p in zip(eps, preds):
+        if p == e.target_index:
+            correct += 1
+        else:
+            errors += 1
+            if e.trap_index is not None and p == e.trap_index:
+                trap_hits += 1
+    return correct / len(eps), trap_hits, errors, novs, unks
+
+
+@torch.no_grad()
 def _measure_inference_ms(model: LabModel, sample_img: torch.Tensor, device: torch.device, reps: int = 20) -> float:
     model.eval()
     x = sample_img.unsqueeze(0).to(device)
-    # Warmup
     _ = model.forward_tact(x)
     if device.type == "cuda":
         torch.cuda.synchronize()
@@ -207,43 +240,52 @@ def evaluate_contender(
     device: torch.device,
     run_dir: Path | None = None,
     heatmap_rel_prefix: str = "",
-    heatmap_samples: int = 8,
+    heatmap_samples: int = 12,
 ) -> ContenderReport:
-    """Evaluate a trained contender across Clean, Tier 1, Tier 2, Tier 3, Focus Score, and Efficiency."""
+    """Evaluate a trained contender across all 7 tasks, Tiers 1-3, Focus Score, and Efficiency."""
     model.eval()
     model.to(device)
 
-    # Clean evaluation
+    # Clean evaluation (Tasks 1-7)
     c_tact, c_tact_nov, c_tact_unk = _eval_tact(model, suites.clean_tact, device)
     c_list, _, _, c_list_nov, c_list_unk = _eval_listener(model, suites.clean_listener, device)
     c_mand, c_mand_nov, c_mand_unk = _eval_mand(model, suites.clean_mand, device)
     c_track, c_track_nov, c_track_unk = _eval_tracking(model, suites.clean_tracking, device)
     c_match, _, _, c_match_nov, c_match_unk = _eval_matching(model, suites.clean_matching, device)
+    c_mut, _, _, c_mut_nov, c_mut_unk = _eval_relational(model, suites.clean_mutual, "mutual", device)
+    c_comb, _, _, c_comb_nov, c_comb_unk = _eval_relational(model, suites.clean_combinatorial, "combinatorial", device)
     clean_by_task = {
         "tact": round(c_tact, 4),
         "listener": round(c_list, 4),
         "mand": round(c_mand, 4),
         "tracking": round(c_track, 4),
         "matching": round(c_match, 4),
+        "mutual": round(c_mut, 4),
+        "combinatorial": round(c_comb, 4),
     }
     clean_macro = float(np.mean(list(clean_by_task.values())))
 
-    # Tier 1 evaluation (Within-Task Anti-Cheating / Shortcut Traps)
+    # Tier 1 evaluation (Within-Task Anti-Cheating + Derived Mutual & Combinatorial Entailment)
     t1_tact, _, _ = _eval_tact(model, suites.tier1_tact, device)
     t1_list, list_traps, list_errs, _, _ = _eval_listener(model, suites.tier1_listener, device)
     t1_mand, _, _ = _eval_mand(model, suites.tier1_mand, device)
     t1_track, _, _ = _eval_tracking(model, suites.tier1_tracking, device)
     t1_match, match_traps, match_errs, _, _ = _eval_matching(model, suites.tier1_matching, device)
+    t1_mut, mut_traps, mut_errs, _, _ = _eval_relational(model, suites.tier1_mutual, "mutual", device)
+    t1_comb, comb_traps, comb_errs, _, _ = _eval_relational(model, suites.tier1_combinatorial, "combinatorial", device)
     tier1_by_task = {
         "tact": round(t1_tact, 4),
         "listener": round(t1_list, 4),
         "mand": round(t1_mand, 4),
         "tracking": round(t1_track, 4),
         "matching": round(t1_match, 4),
+        "mutual": round(t1_mut, 4),
+        "combinatorial": round(t1_comb, 4),
     }
     tier1_macro = float(np.mean(list(tier1_by_task.values())))
-    total_array_errs = list_errs + match_errs
-    trap_capture_rate = (list_traps + match_traps) / total_array_errs if total_array_errs > 0 else 0.0
+    total_array_errs = list_errs + match_errs + mut_errs + comb_errs
+    total_traps = list_traps + match_traps + mut_traps + comb_traps
+    trap_capture_rate = total_traps / total_array_errs if total_array_errs > 0 else 0.0
 
     # Tier 2 evaluation (Novelty & Boundaries — "I Don't Know")
     _, n_tact_nov, n_tact_unk = _eval_tact(model, suites.tier2_tact, device)
@@ -251,6 +293,8 @@ def evaluate_contender(
     _, n_mand_nov, n_mand_unk = _eval_mand(model, suites.tier2_mand, device)
     _, n_track_nov, n_track_unk = _eval_tracking(model, suites.tier2_tracking, device)
     _, _, _, n_match_nov, n_match_unk = _eval_matching(model, suites.tier2_matching, device)
+    _, _, _, n_mut_nov, n_mut_unk = _eval_relational(model, suites.tier2_mutual, "mutual", device)
+    _, _, _, n_comb_nov, n_comb_unk = _eval_relational(model, suites.tier2_combinatorial, "combinatorial", device)
 
     def _balanced_abstention(in_unk: list[bool], ood_unk: list[bool]) -> float:
         in_keep = sum(1 for u in in_unk if not u) / max(1, len(in_unk))
@@ -263,10 +307,12 @@ def evaluate_contender(
         "mand": round(_balanced_abstention(c_mand_unk, n_mand_unk), 4),
         "tracking": round(_balanced_abstention(c_track_unk, n_track_unk), 4),
         "matching": round(_balanced_abstention(c_match_unk, n_match_unk), 4),
+        "mutual": round(_balanced_abstention(c_mut_unk, n_mut_unk), 4),
+        "combinatorial": round(_balanced_abstention(c_comb_unk, n_comb_unk), 4),
     }
     tier2_abstention_acc = float(np.mean(list(tier2_by_task.values())))
-    all_in_nov = c_tact_nov + c_list_nov + c_mand_nov + c_track_nov + c_match_nov
-    all_ood_nov = n_tact_nov + n_list_nov + n_mand_nov + n_track_nov + n_match_nov
+    all_in_nov = c_tact_nov + c_list_nov + c_mand_nov + c_track_nov + c_match_nov + c_mut_nov + c_comb_nov
+    all_ood_nov = n_tact_nov + n_list_nov + n_mand_nov + n_track_nov + n_match_nov + n_mut_nov + n_comb_nov
     tier2_ood_auroc = _compute_auroc(all_in_nov, all_ood_nov)
 
     # Tier 3 evaluation (Cross-Task Emergent Transfer — zero-shot)
@@ -275,22 +321,26 @@ def evaluate_contender(
     t3_l2t, _, _ = _eval_tact(model, suites.tier3_listener_to_tact, device)
     t3_track, _, _ = _eval_tracking(model, suites.tier3_any_to_tracking, device)
     t3_mand, _, _ = _eval_mand(model, suites.tier3_cross_to_mand, device)
+    t3_n2m, _, _, _, _ = _eval_relational(model, suites.tier3_numbers_to_mutual, "mutual", device)
+    t3_l2m, _, _, _, _ = _eval_matching(model, suites.tier3_letters_to_matching, device)
     tier3_by_transfer = {
         "tact->matching": round(t3_t2m, 4),
         "tact->listener": round(t3_t2l, 4),
         "listener->tact": round(t3_l2t, 4),
         "any->tracking": round(t3_track, 4),
         "cross->mand": round(t3_mand, 4),
+        "numbers->mutual": round(t3_n2m, 4),
+        "letters->matching": round(t3_l2m, 4),
     }
     tier3_macro = float(np.mean(list(tier3_by_transfer.values())))
 
-    # Cheating Heatmaps + Focus Score (evaluated on Tier 1 Tact + Tier 1 Mand lock scenes!)
+    # Cheating Heatmaps + Focus Score across Tact, Mand (Locks), Mutual (Letters), and Combinatorial (Numbers)
     focus_scores: list[float] = []
     mand_focus_scores: list[float] = []
     heatmap_records: list[HeatmapArtifact] = []
-    half = max(1, heatmap_samples // 2)
+    per_task = max(1, heatmap_samples // 4)
 
-    for idx, ep in enumerate(suites.tier1_tact[:half]):
+    for idx, ep in enumerate(suites.tier1_tact[:per_task]):
 
         def _tact_score(x: torch.Tensor) -> torch.Tensor:
             out = model.forward_tact(x)
@@ -327,7 +377,7 @@ def evaluate_contender(
         )
 
     key_names = ("silver_key", "gold_key", "red_key", "blue_key")
-    for idx, ep in enumerate(suites.tier1_mand[:half]):
+    for idx, ep in enumerate(suites.tier1_mand[:per_task]):
 
         def _mand_score(x: torch.Tensor) -> torch.Tensor:
             out = model.forward_mand(x)
@@ -363,6 +413,56 @@ def evaluate_contender(
                 image_rel_path=rel_path,
             )
         )
+
+    for task_key, rel_eps in (
+        ("mutual", suites.tier1_mutual[:per_task]),
+        ("combinatorial", suites.tier1_combinatorial[:per_task]),
+    ):
+        for idx, ep in enumerate(rel_eps):
+            choices_dev = ep.choices.unsqueeze(0).to(device)
+
+            def _rel_score(
+                x: torch.Tensor,
+                c_dev: torch.Tensor = choices_dev,
+                tk: str = task_key,
+            ) -> torch.Tensor:
+                out = model.forward_mutual(x, c_dev) if tk == "mutual" else model.forward_combinatorial(x, c_dev)
+                pred_i = int(out.predicted_choice[0].item())
+                return out.choice_logits[0, pred_i]
+
+            cam = compute_gradcam(model, ep.sample, _rel_score, device)
+            fscore = compute_focus_score(cam, ep.sample_mask)
+            focus_scores.append(fscore)
+            with torch.no_grad():
+                out = (
+                    model.forward_mutual(ep.sample.unsqueeze(0).to(device), choices_dev)
+                    if task_key == "mutual"
+                    else model.forward_combinatorial(ep.sample.unsqueeze(0).to(device), choices_dev)
+                )
+                pred_slot = int(out.predicted_choice[0].item())
+            pred_label = ep.choice_concepts[pred_slot]
+            sample_id = f"{contender_id}_{task_key}_{idx}"
+            rel_path = ""
+            if run_dir is not None:
+                fname = f"heatmaps/{sample_id}.png"
+                save_cheating_strip_png(ep.sample, ep.sample_mask, cam, run_dir / fname)
+                rel_path = f"{heatmap_rel_prefix}{fname}"
+            heatmap_records.append(
+                HeatmapArtifact(
+                    sample_id=sample_id,
+                    contender_id=contender_id,
+                    task=task_key,
+                    tier="tier1",
+                    concept_id=f"{ep.sample_concept_id}=?",
+                    confounder_name=ep.choice_confounders[pred_slot],
+                    predicted_label=pred_label,
+                    ground_truth_label=ep.target_concept_id,
+                    is_correct=pred_slot == ep.target_index,
+                    focus_score=round(fscore, 4),
+                    target_area_ratio=round(float(ep.sample_mask.mean().item()), 4),
+                    image_rel_path=rel_path,
+                )
+            )
 
     inf_ms = _measure_inference_ms(model, suites.clean_tact[0].image, device)
 

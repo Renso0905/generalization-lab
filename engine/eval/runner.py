@@ -1,4 +1,4 @@
-"""End-to-end benchmark & k-shot sweep runner writing JSON + PNG artifacts for the web dashboard."""
+"""End-to-end 2D (k_shots x epoch_checkpoints) benchmark runner writing JSON + PNG artifacts."""
 
 from __future__ import annotations
 
@@ -10,7 +10,7 @@ from engine.assets import load_asset_library
 from engine.brackets import evaluate_run_brackets, load_brackets
 from engine.config import LabConfig
 from engine.eval.metrics import ContenderReport, evaluate_contender
-from engine.methods.trainer import train_model
+from engine.methods.trainer import TrainStats, train_model
 from engine.models import build_model
 from engine.suites import build_evaluation_suites, build_training_bundle
 
@@ -27,7 +27,7 @@ def run_benchmark_suite(
     contenders: tuple[tuple[str, str], ...] = DEFAULT_CONTENDERS,
     run_id: str | None = None,
 ) -> dict[str, object]:
-    """Run all contenders across configured k-shots and persist dashboard artifacts."""
+    """Run all contenders across every (k_shot, epoch_checkpoint) cell using single-pass checkpointing."""
     device = config.resolve_device()
     library = load_asset_library(config.assets_dir, seed=config.seed)
     suites = build_evaluation_suites(
@@ -44,8 +44,10 @@ def run_benchmark_suite(
     run_dir.mkdir(parents=True, exist_ok=True)
     rel_prefix = f"runs/{resolved_run_id}/"
 
-    reports: list[ContenderReport] = []
+    checkpoints = tuple(sorted(set(config.epoch_checkpoints))) if config.epoch_checkpoints else (config.epochs,)
     max_k = max(config.k_shots)
+    max_ep = max(checkpoints)
+    reports: list[ContenderReport] = []
 
     for k in config.k_shots:
         train_bundle = build_training_bundle(
@@ -57,31 +59,42 @@ def run_benchmark_suite(
             seed=config.seed,
         )
         for model_name, method_name in contenders:
-            contender_id = f"{model_name}__{method_name}__k{k}"
             model = build_model(model_name)
-            stats = train_model(
+
+            def _on_ckpt(
+                ep_num: int,
+                stats: TrainStats,
+                m=model,
+                mn: str = model_name,
+                meth: str = method_name,
+                k_val: int = k,
+            ) -> None:
+                cid = f"{mn}__{meth}__k{k_val}__e{ep_num}"
+                is_heavy_corner = k_val == max_k and ep_num == max_ep
+                report = evaluate_contender(
+                    contender_id=cid,
+                    model=m,
+                    train_stats=stats,
+                    k_shots=k_val,
+                    suites=suites,
+                    device=device,
+                    run_dir=run_dir if is_heavy_corner else None,
+                    heatmap_rel_prefix=rel_prefix,
+                    heatmap_samples=config.heatmap_samples_per_model if is_heavy_corner else 4,
+                )
+                reports.append(report)
+
+            train_model(
                 model,
                 train_bundle=train_bundle,
                 method_name=method_name,
-                epochs=config.epochs,
+                epochs=max_ep,
                 learning_rate=config.learning_rate,
                 device=device,
                 seed=config.seed,
+                checkpoint_epochs=checkpoints,
+                on_checkpoint=_on_ckpt,
             )
-            # Save full PNG heatmap strips for the highest k-shot slice (plus small sample if single-k)
-            save_dir = run_dir if k == max_k else None
-            report = evaluate_contender(
-                contender_id=contender_id,
-                model=model,
-                train_stats=stats,
-                k_shots=k,
-                suites=suites,
-                device=device,
-                run_dir=save_dir,
-                heatmap_rel_prefix=rel_prefix,
-                heatmap_samples=config.heatmap_samples_per_model if k == max_k else 4,
-            )
-            reports.append(report)
 
     brackets = load_brackets(config.brackets_config)
     bracket_standings = evaluate_run_brackets(reports, brackets=brackets)
@@ -94,7 +107,8 @@ def run_benchmark_suite(
         "image_size": config.image_size,
         "shortcut_strength": config.shortcut_strength,
         "k_shots": list(config.k_shots),
-        "epochs": config.epochs,
+        "epoch_checkpoints": list(checkpoints),
+        "epochs": max_ep,
         "contenders": [r.to_dict() for r in reports],
         "brackets": [s.to_dict() for s in bracket_standings],
     }
@@ -124,6 +138,7 @@ def _update_runs_index(out_root: Path, run_id: str, payload: dict[str, object]) 
             "assets_source": payload["assets_source"],
             "device": payload["device"],
             "k_shots": payload["k_shots"],
+            "epoch_checkpoints": payload["epoch_checkpoints"],
             "summary_path": f"runs/{run_id}/run_summary.json",
         },
     )

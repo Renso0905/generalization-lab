@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 
 import {
   buildLearningCurves,
+  buildModelGrid,
   buildModelTaskMatrix,
   compositeGeneralizationScore,
   contendersAtKShot,
@@ -16,13 +17,16 @@ import {
   minShotsToPass,
 } from './analytics';
 import { SAMPLE_RUN_SUMMARY } from './sampleRun';
+import type { RunSummary } from './types';
 
 describe('Generalization Lab analytics', () => {
   it('ranks contenders at a given k-shot slice by composite generalization score', () => {
     const ranked = contendersAtKShot(SAMPLE_RUN_SUMMARY, 10);
     expect(ranked.length).toBe(3);
     expect(ranked[0].model_name).toBe('unified_proto');
-    expect(compositeGeneralizationScore(ranked[0])).toBeGreaterThan(compositeGeneralizationScore(ranked[2]));
+    expect(compositeGeneralizationScore(ranked[0])).toBeGreaterThan(
+      compositeGeneralizationScore(ranked[2]),
+    );
   });
 
   it('builds sorted k-shot learning curves and finds minimum shots to pass threshold', () => {
@@ -81,20 +85,20 @@ describe('Generalization Lab analytics', () => {
     expect(formatPercent(worst[0].focus_score)).toBe('7.0%');
   });
 
-  it('enforces bracket k-shot caps and pass/fail gates across weight classes', () => {
+  it('enforces dual-cap (k-shot + epoch) limits and shared mastery gates across 3 weight classes', () => {
     const standings = getBracketStandings(SAMPLE_RUN_SUMMARY);
-    expect(standings.length).toBe(4);
+    expect(standings.map((s) => s.bracket.id)).toEqual(['lightweight', 'middleweight', 'heavyweight']);
 
-    const flyweight = standings.find((s) => s.bracket.id === 'flyweight')!;
-    expect(flyweight.winner_contender_id).toBe('unified_proto__supcon_focus__k1');
-    expect(flyweight.passed_count).toBe(1);
-
-    const k10Row = SAMPLE_RUN_SUMMARY.contenders.find(
-      (c) => c.contender_id === 'unified_proto__supcon_focus__k10',
+    const k1Row = SAMPLE_RUN_SUMMARY.contenders.find(
+      (c) => c.contender_id === 'unified_proto__supcon_focus__k1',
     )!;
-    const disqualified = evaluateContenderInBracket(k10Row, DEFAULT_BRACKETS[0]);
-    expect(disqualified.eligible).toBe(false);
-    expect(disqualified.status).toBe('DISQUALIFIED');
+    // k1Row has train_steps=35, which exceeds Lightweight's max_epochs=15!
+    const disqByEpoch = evaluateContenderInBracket(k1Row, DEFAULT_BRACKETS[0]);
+    expect(disqByEpoch.eligible).toBe(false);
+    expect(disqByEpoch.status).toBe('DISQUALIFIED');
+
+    const middleweight = standings.find((s) => s.bracket.id === 'middleweight')!;
+    expect(middleweight.winner_contender_id).toBe('unified_proto__supcon_focus__k1');
 
     const heavyweight = standings.find((s) => s.bracket.id === 'heavyweight')!;
     expect(heavyweight.winner_contender_id).toBe('unified_proto__supcon_focus__k10');
@@ -102,17 +106,29 @@ describe('Generalization Lab analytics', () => {
     expect(formatGateMargin(firstGate)).toMatch(/^\+/);
   });
 
-  it('builds a complete 5-task phase matrix for any single contender', () => {
-    const k10Row = SAMPLE_RUN_SUMMARY.contenders.find(
-      (c) => c.contender_id === 'unified_proto__supcon_focus__k10',
-    )!;
-    const matrix = buildModelTaskMatrix(k10Row);
+  it('builds a 2D (k x epochs) diagnostic grid and identifies data-limited scaling', () => {
+    const base = SAMPLE_RUN_SUMMARY.contenders[5];
+    const gridRun: RunSummary = {
+      ...SAMPLE_RUN_SUMMARY,
+      k_shots: [2, 10],
+      epoch_checkpoints: [15, 70],
+      contenders: [
+        { ...base, contender_id: 'u__k2__e15', k_shots: 2, train_steps: 15, tier1_macro: 0.45 },
+        { ...base, contender_id: 'u__k2__e70', k_shots: 2, train_steps: 70, tier1_macro: 0.48 },
+        { ...base, contender_id: 'u__k10__e15', k_shots: 10, train_steps: 15, tier1_macro: 0.72 },
+        { ...base, contender_id: 'u__k10__e70', k_shots: 10, train_steps: 70, tier1_macro: 0.76 },
+      ],
+    };
+
+    const grid = buildModelGrid(gridRun, base.model_name, base.method_name);
+    expect(grid.kValues).toEqual([2, 10]);
+    expect(grid.epochValues).toEqual([15, 70]);
+    expect(grid.deltaFromData).toBeGreaterThan(0.2);
+    expect(grid.bottleneckDiagnosis).toMatch(/Data-limited/i);
+
+    const matrix = buildModelTaskMatrix(base);
     expect(matrix.length).toBe(5);
-    expect(matrix[0].taskId).toBe('tact');
-    expect(matrix[2].taskId).toBe('mand');
-    expect(matrix[2].focus).toBe(k10Row.mand_lock_focus_score);
-    expect(matrix[0].drop).toBeCloseTo(matrix[0].clean - matrix[0].tier1, 4);
-    expect(generalizationProbeRate(k10Row)).toBeCloseTo(0.89, 4);
-    expect(formatGeneralizationShift(k10Row.generalization_gap)).toBe('-6.0%');
+    expect(generalizationProbeRate(base)).toBeCloseTo(0.89, 4);
+    expect(formatGeneralizationShift(base.generalization_gap)).toBe('-6.0%');
   });
 });

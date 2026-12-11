@@ -1,16 +1,23 @@
-"""Disjoint concept registry and attribute vocabulary for the 5 VB-MAPP tasks."""
+"""Disjoint concept registry and attribute vocabulary for Tasks 1-5 (Perceptual) and 6-7 (Relational RFT)."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 
-TASK_NAMES: tuple[str, ...] = (
+PERCEPTUAL_TASKS: tuple[str, ...] = (
     "tact",
     "listener",
     "mand",
     "tracking",
     "matching",
 )
+
+RELATIONAL_TASKS: tuple[str, ...] = (
+    "mutual",
+    "combinatorial",
+)
+
+TASK_NAMES: tuple[str, ...] = PERCEPTUAL_TASKS + RELATIONAL_TASKS
 
 
 @dataclass(frozen=True)
@@ -64,13 +71,55 @@ CONCEPT_SPECS: tuple[ConceptSpec, ...] = (
     ConceptSpec("boat", "Boat", "vehicles", "matching", False, "harbor_waves", "gold", "hull"),
     ConceptSpec("train", "Train", "vehicles", "matching", True, "rail_ballast", "green", "locomotive"),
     ConceptSpec("bicycle", "Bicycle", "vehicles", "matching", True, "brick_path", "orange", "two_wheel"),
+    # Task 6: Mutual Entailment — Visual Letter Cards (disjoint; Option A MET + held-out one-way pairs)
+    ConceptSpec("letter_a", "Letter A", "letters", "mutual", False, "kitchen_tile", "navy", "glyph"),
+    ConceptSpec("letter_b", "Letter B", "letters", "mutual", False, "kitchen_tile", "teal", "glyph"),
+    ConceptSpec("letter_c", "Letter C", "letters", "mutual", False, "meadow_grass", "ceramic_red", "glyph"),
+    ConceptSpec("letter_d", "Letter D", "letters", "mutual", False, "meadow_grass", "orange", "glyph"),
+    ConceptSpec("letter_e", "Letter E", "letters", "mutual", False, "sky_clouds", "green", "glyph"),
+    ConceptSpec("letter_f", "Letter F", "letters", "mutual", False, "sky_clouds", "brown", "glyph"),
+    ConceptSpec("letter_g", "Letter G", "letters", "mutual", False, "harbor_waves", "purple", "glyph"),
+    ConceptSpec("letter_h", "Letter H", "letters", "mutual", False, "harbor_waves", "brass", "glyph"),
+    ConceptSpec("letter_z", "Letter Z", "letters", "mutual", True, "rain_slate", "grey", "glyph"),
+    # Task 7: Combinatorial Entailment — Visual Number Cards (disjoint; Option A MET + held-out chains)
+    ConceptSpec("num_1", "Number 1", "numbers", "combinatorial", False, "wood_table", "red", "digit"),
+    ConceptSpec("num_2", "Number 2", "numbers", "combinatorial", False, "wood_table", "blue", "digit"),
+    ConceptSpec("num_3", "Number 3", "numbers", "combinatorial", False, "wood_table", "gold", "digit"),
+    ConceptSpec("num_4", "Number 4", "numbers", "combinatorial", False, "living_carpet", "teal", "digit"),
+    ConceptSpec("num_5", "Number 5", "numbers", "combinatorial", False, "living_carpet", "orange", "digit"),
+    ConceptSpec("num_6", "Number 6", "numbers", "combinatorial", False, "living_carpet", "navy", "digit"),
+    ConceptSpec("num_7", "Number 7", "numbers", "combinatorial", False, "asphalt_road", "green", "digit"),
+    ConceptSpec("num_8", "Number 8", "numbers", "combinatorial", False, "asphalt_road", "purple", "digit"),
+    ConceptSpec("num_9", "Number 9", "numbers", "combinatorial", False, "asphalt_road", "brass", "digit"),
+    ConceptSpec("num_0", "Number 0", "numbers", "combinatorial", True, "plaster_wall", "grey", "digit"),
+)
+
+# Task 6 (Mutual Entailment — Letters) relations:
+# MET pairs are trained in BOTH directions so any architecture can learn the symmetry frame.
+MUTUAL_MET_PAIRS: tuple[tuple[str, str], ...] = (
+    ("letter_a", "letter_b"),
+    ("letter_e", "letter_f"),
+)
+# Held-out pairs are trained ONLY forward (X -> Y), then tested backwards (Y = ? -> X) in Tier 1!
+MUTUAL_ONEWAY_PAIRS: tuple[tuple[str, str], ...] = (
+    ("letter_c", "letter_d"),
+    ("letter_g", "letter_h"),
+)
+
+# Task 7 (Combinatorial Entailment — Numbers) chains:
+# MET triangle is trained on ALL 3 links (1<->2, 2<->3, 3<->1) to teach transitivity + equivalence.
+COMBINATORIAL_MET_CHAINS: tuple[tuple[str, str, str], ...] = (("num_1", "num_2", "num_3"),)
+# Held-out chains train ONLY adjacent forward links (X->Y, Y->Z), then test derived C=A (Z=?->X) in Tier 1!
+COMBINATORIAL_ONEWAY_CHAINS: tuple[tuple[str, str, str], ...] = (
+    ("num_4", "num_5", "num_6"),
+    ("num_7", "num_8", "num_9"),
 )
 
 CONCEPTS_BY_ID: dict[str, ConceptSpec] = {spec.concept_id: spec for spec in CONCEPT_SPECS}
 ALL_CONCEPT_IDS: tuple[str, ...] = tuple(spec.concept_id for spec in CONCEPT_SPECS)
 CONCEPT_TO_INDEX: dict[str, int] = {cid: idx for idx, cid in enumerate(ALL_CONCEPT_IDS)}
 
-# Structured shared attributes used for Tier 3 Tact/Matching/Tracking -> Mand transfer
+# Structured shared attributes used for Tier 3 Cross-Task -> Mand transfer
 COLOR_VOCAB: tuple[str, ...] = (
     "silver",
     "gold",
@@ -114,6 +163,8 @@ SHAPE_VOCAB: tuple[str, ...] = (
     "hull",
     "locomotive",
     "two_wheel",
+    "glyph",
+    "digit",
 )
 SHAPE_TO_INDEX: dict[str, int] = {s: i for i, s in enumerate(SHAPE_VOCAB)}
 
@@ -145,7 +196,7 @@ def novel_concept_ids_for_task(task: str) -> tuple[str, ...]:
 
 
 def assert_disjoint_training_stimuli() -> None:
-    """Verify zero concept overlap across the 5 training tasks and between train and novel sets."""
+    """Verify zero concept overlap across all 7 training tasks and between train and novel sets."""
     seen_train: set[str] = set()
     seen_novel: set[str] = set()
     for task in TASK_NAMES:

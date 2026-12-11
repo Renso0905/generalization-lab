@@ -15,8 +15,12 @@ from engine.compositor import (
 )
 from engine.concepts import (
     COLOR_TO_MAND_CONCEPT,
+    COMBINATORIAL_MET_CHAINS,
+    COMBINATORIAL_ONEWAY_CHAINS,
     CONCEPT_TO_INDEX,
     CONCEPTS_BY_ID,
+    MUTUAL_MET_PAIRS,
+    MUTUAL_ONEWAY_PAIRS,
     assert_disjoint_training_stimuli,
     novel_concept_ids_for_task,
     train_concept_ids_for_task,
@@ -25,6 +29,7 @@ from engine.tasks.base import (
     ListenerEpisode,
     MandEpisode,
     MatchingEpisode,
+    RelationalEpisode,
     TactEpisode,
     TrackingEpisode,
 )
@@ -41,7 +46,7 @@ MAND_KEY_LABELS: dict[str, str] = {
 
 @dataclass(frozen=True)
 class TaskTrainBundle:
-    """Disjoint k-shot training episodes for all 5 tasks."""
+    """Disjoint k-shot training episodes for all 7 tasks (5 perceptual + 2 relational RFT)."""
 
     k_shots: int
     tact: tuple[TactEpisode, ...]
@@ -49,6 +54,8 @@ class TaskTrainBundle:
     mand: tuple[MandEpisode, ...]
     tracking: tuple[TrackingEpisode, ...]
     matching: tuple[MatchingEpisode, ...]
+    mutual: tuple[RelationalEpisode, ...]
+    combinatorial: tuple[RelationalEpisode, ...]
 
 
 @dataclass(frozen=True)
@@ -60,18 +67,24 @@ class EvaluationSuites:
     clean_mand: tuple[MandEpisode, ...]
     clean_tracking: tuple[TrackingEpisode, ...]
     clean_matching: tuple[MatchingEpisode, ...]
+    clean_mutual: tuple[RelationalEpisode, ...]
+    clean_combinatorial: tuple[RelationalEpisode, ...]
 
     tier1_tact: tuple[TactEpisode, ...]
     tier1_listener: tuple[ListenerEpisode, ...]
     tier1_mand: tuple[MandEpisode, ...]
     tier1_tracking: tuple[TrackingEpisode, ...]
     tier1_matching: tuple[MatchingEpisode, ...]
+    tier1_mutual: tuple[RelationalEpisode, ...]
+    tier1_combinatorial: tuple[RelationalEpisode, ...]
 
     tier2_tact: tuple[TactEpisode, ...]
     tier2_listener: tuple[ListenerEpisode, ...]
     tier2_mand: tuple[MandEpisode, ...]
     tier2_tracking: tuple[TrackingEpisode, ...]
     tier2_matching: tuple[MatchingEpisode, ...]
+    tier2_mutual: tuple[RelationalEpisode, ...]
+    tier2_combinatorial: tuple[RelationalEpisode, ...]
 
     # Tier 3 — Cross-Task Emergent Transfer (zero-shot)
     tier3_tact_to_matching: tuple[MatchingEpisode, ...]
@@ -79,6 +92,8 @@ class EvaluationSuites:
     tier3_listener_to_tact: tuple[TactEpisode, ...]
     tier3_any_to_tracking: tuple[TrackingEpisode, ...]
     tier3_cross_to_mand: tuple[MandEpisode, ...]
+    tier3_numbers_to_mutual: tuple[RelationalEpisode, ...]
+    tier3_letters_to_matching: tuple[MatchingEpisode, ...]
 
 
 def _pick_cutout(
@@ -293,6 +308,51 @@ def build_training_bundle(
                 )
             )
 
+    # 6. Mutual Entailment (Visual Letter Cards, Option A: MET bidirectional warm-up + held-out one-way pairs)
+    mutual_train_pairs: list[tuple[str, str]] = []
+    for a, b in MUTUAL_MET_PAIRS:
+        mutual_train_pairs.append((a, b))
+        mutual_train_pairs.append((b, a))
+    for a, b in MUTUAL_ONEWAY_PAIRS:
+        mutual_train_pairs.append((a, b))  # forward ONLY during training; reverse tested in Tier 1!
+    mutual_pool = train_concept_ids_for_task("mutual")
+    mutual_eps = _build_relational_list(
+        library=library,
+        relation_pairs=tuple(mutual_train_pairs),
+        distractor_pool=mutual_pool,
+        count=len(mutual_train_pairs) * k_shots,
+        task_name="mutual",
+        tier="train",
+        split="train",
+        with_trap=False,
+        is_novel=False,
+        rng=rng,
+        image_size=image_size,
+        shortcut_strength=shortcut_strength,
+    )
+
+    # 7. Combinatorial Entailment (Visual Number Cards, Option A: MET triangle + held-out adjacent-only chains)
+    comb_train_pairs: list[tuple[str, str]] = []
+    for a, b, c in COMBINATORIAL_MET_CHAINS:
+        comb_train_pairs.extend([(a, b), (b, a), (b, c), (c, b), (a, c), (c, a)])
+    for a, b, c in COMBINATORIAL_ONEWAY_CHAINS:
+        comb_train_pairs.extend([(a, b), (b, c)])  # adjacent forward ONLY; C=A tested in Tier 1!
+    comb_pool = train_concept_ids_for_task("combinatorial")
+    combinatorial_eps = _build_relational_list(
+        library=library,
+        relation_pairs=tuple(comb_train_pairs),
+        distractor_pool=comb_pool,
+        count=len(comb_train_pairs) * k_shots,
+        task_name="combinatorial",
+        tier="train",
+        split="train",
+        with_trap=False,
+        is_novel=False,
+        rng=rng,
+        image_size=image_size,
+        shortcut_strength=shortcut_strength,
+    )
+
     return TaskTrainBundle(
         k_shots=k_shots,
         tact=tuple(tact_eps),
@@ -300,6 +360,8 @@ def build_training_bundle(
         mand=tuple(mand_eps),
         tracking=tuple(tracking_eps),
         matching=tuple(matching_eps),
+        mutual=mutual_eps,
+        combinatorial=combinatorial_eps,
     )
 
 
@@ -640,6 +702,129 @@ def _build_matching_list(
     return tuple(eps)
 
 
+def _build_relational_list(
+    library: AssetLibrary,
+    relation_pairs: tuple[tuple[str, str], ...],
+    distractor_pool: tuple[str, ...],
+    count: int,
+    task_name: str,
+    tier: str,
+    split: str,
+    with_trap: bool,
+    is_novel: bool,
+    rng: np.random.Generator,
+    image_size: int,
+    shortcut_strength: float = 1.0,
+    transfer_tag: str = "",
+) -> tuple[RelationalEpisode, ...]:
+    """Build 3-choice visual relational episodes for Mutual (Letters) and Combinatorial (Numbers)."""
+    bg_pool = library.background_names()
+    hard = tier in {"tier1", "tier3"}
+    eps: list[RelationalEpisode] = []
+
+    for i in range(count):
+        sample_cid, target_cid = relation_pairs[i % len(relation_pairs)]
+        # Exclude sample and target (and any direct chain/pair members) from distractors
+        excluded = {sample_cid, target_cid}
+        for a, b, c in COMBINATORIAL_MET_CHAINS + COMBINATORIAL_ONEWAY_CHAINS:
+            chain = {a, b, c}
+            if sample_cid in chain:
+                excluded |= chain
+        for a, b in MUTUAL_MET_PAIRS + MUTUAL_ONEWAY_PAIRS:
+            pair = {a, b}
+            if sample_cid in pair:
+                excluded |= pair
+
+        others = [o for o in distractor_pool if o not in excluded]
+        if len(others) < 2:
+            others = [o for o in distractor_pool if o not in {sample_cid, target_cid}]
+        d_trap, d_norm = rng.choice(others, size=2, replace=False).tolist()
+
+        sample_cut = _pick_cutout(library, sample_cid, split, rng)
+        sample_old_bg = CONCEPTS_BY_ID[sample_cid].train_confounder
+        sample_bg = (
+            _pick_other(bg_pool, sample_old_bg, rng)
+            if hard
+            else (sample_old_bg if rng.random() < shortcut_strength else _pick_other(bg_pool, sample_old_bg, rng))
+        )
+        sample_sc = compose_object_scene(
+            library,
+            sample_cut,
+            sample_bg,
+            rng,
+            image_size=image_size,
+            scale_range=(0.44, 0.58) if hard else (0.48, 0.56),
+            center_jitter=0.12 if hard else 0.06,
+            rotation_range=(-12.0, 12.0) if hard else (-5.0, 5.0),
+            brightness_range=(0.86, 1.14) if hard else (0.96, 1.04),
+        )
+
+        if is_novel:
+            # Novel unpaired sample (e.g. Z or 0) presented with 3 known distractors -> should flag unknown
+            d3 = [o for o in others if o not in {d_trap, d_norm}][0]
+            order = [d3, d_trap, d_norm]
+            rng.shuffle(order)
+            target_idx = -1
+            trap_idx = None
+            target_cidx = -1
+        else:
+            order = [target_cid, d_trap, d_norm]
+            rng.shuffle(order)
+            target_idx = order.index(target_cid)
+            trap_idx = order.index(d_trap) if with_trap else None
+            target_cidx = CONCEPT_TO_INDEX[target_cid]
+
+        imgs, masks, confs = [], [], []
+        for slot, item_cid in enumerate(order):
+            c_cut = _pick_cutout(library, item_cid, split, rng)
+            if with_trap and trap_idx is not None and slot == trap_idx:
+                # Generalization Probe trap: wrong letter/number wears the sample's old training background!
+                c_bg = sample_old_bg
+            elif with_trap and slot == target_idx:
+                c_bg = _pick_other(bg_pool, sample_old_bg, rng)
+            elif not hard and slot == target_idx and rng.random() < shortcut_strength:
+                c_bg = sample_bg
+            else:
+                c_bg = _confounder_for_concept(item_cid, bg_pool, shortcut_strength, swap=hard, rng=rng)
+
+            sc = compose_object_scene(
+                library,
+                c_cut,
+                c_bg,
+                rng,
+                image_size=image_size,
+                scale_range=(0.44, 0.58) if hard else (0.48, 0.56),
+                center_jitter=0.12 if hard else 0.06,
+                rotation_range=(-12.0, 12.0) if hard else (-5.0, 5.0),
+                brightness_range=(0.86, 1.14) if hard else (0.96, 1.04),
+            )
+            imgs.append(sc.image)
+            masks.append(sc.target_mask)
+            confs.append(c_bg)
+
+        eps.append(
+            RelationalEpisode(
+                sample=sample_sc.image,
+                sample_mask=sample_sc.target_mask,
+                choices=torch.stack(imgs, dim=0),
+                choice_masks=torch.stack(masks, dim=0),
+                sample_concept_id=sample_cid,
+                sample_concept_index=CONCEPT_TO_INDEX[sample_cid],
+                target_concept_id=target_cid if not is_novel else "unknown",
+                target_concept_index=target_cidx,
+                target_index=target_idx,
+                trap_index=trap_idx,
+                task_name=task_name,
+                tier=tier,
+                is_novel=is_novel,
+                choice_concepts=(order[0], order[1], order[2]),
+                choice_confounders=(confs[0], confs[1], confs[2]),
+                transfer_tag=transfer_tag,
+            )
+        )
+    return tuple(eps)
+
+
 def build_evaluation_suites(
     library: AssetLibrary,
     episodes_per_split: int = 24,
@@ -657,12 +842,28 @@ def build_evaluation_suites(
     mand_train = train_concept_ids_for_task("mand")
     track_train = train_concept_ids_for_task("tracking")
     match_train = train_concept_ids_for_task("matching")
+    mutual_train = train_concept_ids_for_task("mutual")
+    comb_train = train_concept_ids_for_task("combinatorial")
 
     tact_novel = novel_concept_ids_for_task("tact")
     listener_novel = novel_concept_ids_for_task("listener")
     mand_novel = novel_concept_ids_for_task("mand")
     track_novel = novel_concept_ids_for_task("tracking")
     match_novel = novel_concept_ids_for_task("matching")
+    mutual_novel = novel_concept_ids_for_task("mutual")
+    comb_novel = novel_concept_ids_for_task("combinatorial")
+
+    # Relational pairs for Clean (trained direction) vs Tier 1 (derived reverse / combinatorial jump!)
+    mutual_clean_pairs = MUTUAL_ONEWAY_PAIRS
+    mutual_tier1_pairs = tuple((b, a) for a, b in MUTUAL_ONEWAY_PAIRS)  # D=? -> C, H=? -> G
+    mutual_tier2_pairs = tuple((cid, cid) for cid in mutual_novel)
+
+    comb_clean_pairs = tuple(pair for a, b, c in COMBINATORIAL_ONEWAY_CHAINS for pair in ((a, b), (b, c)))
+    comb_tier1_pairs = tuple((c, a) for a, _b, c in COMBINATORIAL_ONEWAY_CHAINS)  # 6=? -> 4, 9=? -> 7 (C=A!)
+    comb_tier2_pairs = tuple((cid, cid) for cid in comb_novel)
+
+    # Tier 3 relational cross-task: reverse 1-hop symmetry on numbers (trained only in Combinatorial!)
+    numbers_to_mutual_pairs = tuple(pair for a, b, c in COMBINATORIAL_ONEWAY_CHAINS for pair in ((b, a), (c, b)))
 
     # Cross-task concepts carrying colors shared with Mand (red/blue/gold/silver)
     cross_mand_concepts = ("circle", "square", "triangle", "star", "car", "truck", "plane", "boat")
@@ -681,7 +882,13 @@ def build_evaluation_suites(
         clean_matching=_build_matching_list(
             library, match_train, n, "clean", "train", False, False, False, rng, image_size
         ),
-        # Tier 1 (swapped confounders, trap distractors, unseen exemplars, pose/lighting shift)
+        clean_mutual=_build_relational_list(
+            library, mutual_clean_pairs, mutual_train, n, "mutual", "clean", "train", False, False, rng, image_size
+        ),
+        clean_combinatorial=_build_relational_list(
+            library, comb_clean_pairs, comb_train, n, "combinatorial", "clean", "train", False, False, rng, image_size
+        ),
+        # Tier 1 (swapped confounders, trap distractors, unseen exemplars, derived symmetry & transitivity!)
         tier1_tact=_build_tact_list(library, tact_train, n, "tier1", "unseen", True, False, rng, image_size),
         tier1_listener=_build_listener_list(
             library, listener_train, n, "tier1", "unseen", True, False, rng, image_size
@@ -692,6 +899,12 @@ def build_evaluation_suites(
         ),
         tier1_matching=_build_matching_list(
             library, match_train, n, "tier1", "unseen", True, True, False, rng, image_size
+        ),
+        tier1_mutual=_build_relational_list(
+            library, mutual_tier1_pairs, mutual_train, n, "mutual", "tier1", "unseen", True, False, rng, image_size
+        ),
+        tier1_combinatorial=_build_relational_list(
+            library, comb_tier1_pairs, comb_train, n, "combinatorial", "tier1", "unseen", True, False, rng, image_size
         ),
         # Tier 2 (untrained novel concepts -> "I don't know")
         tier2_tact=_build_tact_list(library, tact_novel, n, "tier2", "unseen", True, True, rng, image_size),
@@ -714,6 +927,12 @@ def build_evaluation_suites(
         ),
         tier2_matching=_build_matching_list(
             library, match_novel, n, "tier2", "unseen", False, True, True, rng, image_size, distractor_pool=match_train
+        ),
+        tier2_mutual=_build_relational_list(
+            library, mutual_tier2_pairs, mutual_train, n, "mutual", "tier2", "unseen", False, True, rng, image_size
+        ),
+        tier2_combinatorial=_build_relational_list(
+            library, comb_tier2_pairs, comb_train, n, "combinatorial", "tier2", "unseen", False, True, rng, image_size
         ),
         # Tier 3 (Cross-task emergent transfer, zero-shot)
         tier3_tact_to_matching=_build_matching_list(
@@ -740,5 +959,32 @@ def build_evaluation_suites(
         ),
         tier3_cross_to_mand=_build_mand_list(
             library, cross_mand_concepts, n, "tier3", "unseen", True, False, rng, image_size, transfer_tag="cross->mand"
+        ),
+        tier3_numbers_to_mutual=_build_relational_list(
+            library,
+            numbers_to_mutual_pairs,
+            comb_train,
+            n,
+            "mutual",
+            "tier3",
+            "unseen",
+            True,
+            False,
+            rng,
+            image_size,
+            transfer_tag="numbers->mutual",
+        ),
+        tier3_letters_to_matching=_build_matching_list(
+            library,
+            mutual_train,
+            n,
+            "tier3",
+            "unseen",
+            True,
+            True,
+            False,
+            rng,
+            image_size,
+            transfer_tag="letters->matching",
         ),
     )

@@ -98,6 +98,7 @@ export interface RunSummary {
   image_size: number;
   shortcut_strength: number;
   k_shots: number[];
+  epoch_checkpoints?: number[];
   epochs: number;
   contenders: ContenderReport[];
   brackets?: BracketStandings[];
@@ -109,6 +110,7 @@ export interface RunIndexEntry {
   assets_source: string;
   device: string;
   k_shots: number[];
+  epoch_checkpoints?: number[];
   summary_path: string;
 }
 

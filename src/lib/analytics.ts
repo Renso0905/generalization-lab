@@ -19,31 +19,27 @@ const SHARED_MASTERY_GATES = {
 
 export const DEFAULT_BRACKETS: BracketSpec[] = [
   {
-    id: 'flyweight',
-    name: 'Flyweight (1-Shot)',
-    description: 'Pass the full mastery exam using at most 1 training example per concept.',
-    max_k_shots: 1,
-    gates: SHARED_MASTERY_GATES,
-  },
-  {
     id: 'lightweight',
-    name: 'Lightweight (2-Shot)',
-    description: 'Pass the full mastery exam using at most 2 training examples per concept.',
+    name: 'Lightweight',
+    description: 'Pass the full mastery exam using at most 2 examples per concept and 15 training epochs.',
     max_k_shots: 2,
+    max_epochs: 15,
     gates: SHARED_MASTERY_GATES,
   },
   {
     id: 'middleweight',
-    name: 'Middleweight (5-Shot)',
-    description: 'Pass the full mastery exam using at most 5 training examples per concept.',
+    name: 'Middleweight',
+    description: 'Pass the full mastery exam using at most 5 examples per concept and 35 training epochs.',
     max_k_shots: 5,
+    max_epochs: 35,
     gates: SHARED_MASTERY_GATES,
   },
   {
     id: 'heavyweight',
-    name: 'Heavyweight (10-Shot)',
-    description: 'Pass the full mastery exam using at most 10 training examples per concept.',
+    name: 'Heavyweight',
+    description: 'Pass the full mastery exam using at most 10 examples per concept and 70 training epochs.',
     max_k_shots: 10,
+    max_epochs: 70,
     gates: SHARED_MASTERY_GATES,
   },
 ];
@@ -71,11 +67,31 @@ export function compositeGeneralizationScore(row: ContenderReport): number {
   return 0.35 * row.tier1_macro + 0.25 * row.tier2_abstention_acc + 0.4 * row.tier3_macro;
 }
 
-export function contendersAtKShot(run: RunSummary, kShots: number): ContenderReport[] {
-  return run.contenders
-    .filter((c) => c.k_shots === kShots)
+export function getEpochCheckpoints(run: RunSummary): number[] {
+  if (Array.isArray(run.epoch_checkpoints) && run.epoch_checkpoints.length > 0) {
+    return run.epoch_checkpoints.slice().sort((a, b) => a - b);
+  }
+  const uniq = Array.from(new Set(run.contenders.map((c) => c.train_steps)));
+  return uniq.sort((a, b) => a - b);
+}
+
+export function contendersAtSlice(
+  run: RunSummary,
+  kShots: number,
+  epochs?: number,
+): ContenderReport[] {
+  const targetEpochs = epochs ?? Math.max(...getEpochCheckpoints(run));
+  const exact = run.contenders.filter(
+    (c) => c.k_shots === kShots && c.train_steps === targetEpochs,
+  );
+  const rows = exact.length > 0 ? exact : run.contenders.filter((c) => c.k_shots === kShots);
+  return rows
     .slice()
     .sort((a, b) => compositeGeneralizationScore(b) - compositeGeneralizationScore(a));
+}
+
+export function contendersAtKShot(run: RunSummary, kShots: number): ContenderReport[] {
+  return contendersAtSlice(run, kShots);
 }
 
 export function extractHeatmaps(
@@ -106,12 +122,23 @@ export function extractHeatmaps(
 }
 
 export function buildLearningCurves(run: RunSummary): LearningCurveSeries[] {
+  const maxEp = Math.max(...getEpochCheckpoints(run));
   const groups = new Map<string, ContenderReport[]>();
   for (const row of run.contenders) {
+    // Use the highest epoch checkpoint per k so learning curves show data-scaling cleanly
+    if (row.train_steps !== maxEp) continue;
     const key = `${row.model_name}__${row.method_name}`;
     const list = groups.get(key) ?? [];
     list.push(row);
     groups.set(key, list);
+  }
+  if (groups.size === 0) {
+    for (const row of run.contenders) {
+      const key = `${row.model_name}__${row.method_name}`;
+      const list = groups.get(key) ?? [];
+      list.push(row);
+      groups.set(key, list);
+    }
   }
 
   const series: LearningCurveSeries[] = [];
@@ -203,7 +230,7 @@ export function evaluateContenderInBracket(
     },
     {
       gate_id: 'gap',
-      label: 'Generalization Gap',
+      label: 'Generalization Drop',
       actual: row.generalization_gap,
       threshold: g.max_gap,
       comparator: '<=',
@@ -277,16 +304,19 @@ export function formatGateMargin(gate: BracketGateResult): string {
 }
 
 /**
- * Generalization Probe success rate: percentage of Tier 1 shortcut-trap array probes
- * (Listener + Matching, where a distractor wears the target's old training background)
- * that the model answered correctly. Falls back to (1 - trap_capture_rate) if task
- * breakdowns are absent.
+ * Generalization Probe success rate: percentage of Tier 1 shortcut-trap 3-choice array probes
+ * (Listener, Matching, Mutual, Combinatorial) that the model answered correctly.
  */
 export function generalizationProbeRate(row: ContenderReport): number {
-  const listener = row.tier1_by_task?.listener;
-  const matching = row.tier1_by_task?.matching;
-  if (typeof listener === 'number' && typeof matching === 'number') {
-    return Number(((listener + matching) / 2).toFixed(4));
+  const probeTasks = ['listener', 'matching', 'mutual', 'combinatorial'];
+  const vals: number[] = [];
+  for (const key of probeTasks) {
+    const v = row.tier1_by_task?.[key];
+    if (typeof v === 'number') vals.push(v);
+  }
+  if (vals.length > 0) {
+    const mean = vals.reduce((acc, v) => acc + v, 0) / vals.length;
+    return Number(mean.toFixed(4));
   }
   return Number((1 - row.trap_capture_rate).toFixed(4));
 }
@@ -301,6 +331,7 @@ export function formatGeneralizationShift(gap: number): string {
 export interface TaskPhaseRow {
   taskId: string;
   taskLabel: string;
+  group: 'perceptual' | 'relational';
   clean: number;
   tier1: number;
   drop: number;
@@ -308,12 +339,14 @@ export interface TaskPhaseRow {
   focus: number | null;
 }
 
-const TASK_LABELS: Array<[string, string]> = [
-  ['tact', '1. Tact (Objects)'],
-  ['listener', '2. Listener (Animals)'],
-  ['mand', '3. Mand (Door & Locks)'],
-  ['tracking', '4. Tracking (Shapes)'],
-  ['matching', '5. Matching (Vehicles)'],
+const TASK_DEFS: Array<[string, string, 'perceptual' | 'relational']> = [
+  ['tact', '1. Tact (Objects)', 'perceptual'],
+  ['listener', '2. Listener (Animals)', 'perceptual'],
+  ['mand', '3. Mand (Door & Locks)', 'perceptual'],
+  ['tracking', '4. Tracking (Shapes)', 'perceptual'],
+  ['matching', '5. Matching (Vehicles)', 'perceptual'],
+  ['mutual', '6. Mutual Entailment (Letters)', 'relational'],
+  ['combinatorial', '7. Combinatorial Entailment (Numbers)', 'relational'],
 ];
 
 export const TRANSFER_LABELS: Record<string, string> = {
@@ -322,6 +355,8 @@ export const TRANSFER_LABELS: Record<string, string> = {
   'listener->tact': 'Listener → Tact (name animals from Listener)',
   'any->tracking': 'Any Object → Tracking (track unseen objects/animals)',
   'cross->mand': 'Cross-Task → Mand (use learned color/shape on a door lock)',
+  'numbers->mutual': 'Numbers → Mutual (reverse 1-hop on Combinatorial numbers)',
+  'letters->matching': 'Letters → Matching (match unseen letter cards)',
 };
 
 export function buildModelTaskMatrix(row: ContenderReport): TaskPhaseRow[] {
@@ -332,25 +367,108 @@ export function buildModelTaskMatrix(row: ContenderReport): TaskPhaseRow[] {
     focusByTask.set(hm.task, arr);
   }
 
-  return TASK_LABELS.map(([taskId, taskLabel]) => {
-    const clean = row.clean_by_task[taskId] ?? 0;
-    const tier1 = row.tier1_by_task[taskId] ?? 0;
-    const tier2 = row.tier2_by_task[taskId] ?? 0;
-    const hmScores = focusByTask.get(taskId);
-    let focus: number | null = null;
-    if (hmScores && hmScores.length > 0) {
-      focus = hmScores.reduce((acc, v) => acc + v, 0) / hmScores.length;
-    } else if (taskId === 'mand') {
-      focus = row.mand_lock_focus_score;
+  return TASK_DEFS.filter(([taskId]) => taskId in row.clean_by_task || taskId in row.tier1_by_task).map(
+    ([taskId, taskLabel, group]) => {
+      const clean = row.clean_by_task[taskId] ?? 0;
+      const tier1 = row.tier1_by_task[taskId] ?? 0;
+      const tier2 = row.tier2_by_task[taskId] ?? 0;
+      const hmScores = focusByTask.get(taskId);
+      let focus: number | null = null;
+      if (hmScores && hmScores.length > 0) {
+        focus = hmScores.reduce((acc, v) => acc + v, 0) / hmScores.length;
+      } else if (taskId === 'mand') {
+        focus = row.mand_lock_focus_score;
+      }
+      return {
+        taskId,
+        taskLabel,
+        group,
+        clean,
+        tier1,
+        drop: Number((clean - tier1).toFixed(4)),
+        tier2,
+        focus,
+      };
+    },
+  );
+}
+
+export interface ModelGridData {
+  kValues: number[];
+  epochValues: number[];
+  cells: Record<string, ContenderReport>; // key `${k}__${epochs}`
+  deltaFromData: number; // average Tier 1 gain going from min k -> max k
+  deltaFromEpochs: number; // average Tier 1 gain going from min epoch -> max epoch
+  bottleneckDiagnosis: string;
+}
+
+export function buildModelGrid(
+  run: RunSummary,
+  modelName: string,
+  methodName: string,
+): ModelGridData {
+  const matching = run.contenders.filter(
+    (c) => c.model_name === modelName && c.method_name === methodName,
+  );
+  const kValues = Array.from(new Set(matching.map((c) => c.k_shots))).sort((a, b) => a - b);
+  const epochValues = Array.from(new Set(matching.map((c) => c.train_steps))).sort((a, b) => a - b);
+  const cells: Record<string, ContenderReport> = {};
+  for (const row of matching) {
+    cells[`${row.k_shots}__${row.train_steps}`] = row;
+  }
+
+  const dataDeltas: number[] = [];
+  if (kValues.length >= 2) {
+    const kMin = kValues[0];
+    const kMax = kValues[kValues.length - 1];
+    for (const ep of epochValues) {
+      const lo = cells[`${kMin}__${ep}`];
+      const hi = cells[`${kMax}__${ep}`];
+      if (lo && hi) dataDeltas.push(hi.tier1_macro - lo.tier1_macro);
     }
-    return {
-      taskId,
-      taskLabel,
-      clean,
-      tier1,
-      drop: Number((clean - tier1).toFixed(4)),
-      tier2,
-      focus,
-    };
-  });
+  }
+
+  const epochDeltas: number[] = [];
+  if (epochValues.length >= 2) {
+    const eMin = epochValues[0];
+    const eMax = epochValues[epochValues.length - 1];
+    for (const k of kValues) {
+      const lo = cells[`${k}__${eMin}`];
+      const hi = cells[`${k}__${eMax}`];
+      if (lo && hi) epochDeltas.push(hi.tier1_macro - lo.tier1_macro);
+    }
+  }
+
+  const deltaFromData =
+    dataDeltas.length > 0 ? dataDeltas.reduce((a, b) => a + b, 0) / dataDeltas.length : 0;
+  const deltaFromEpochs =
+    epochDeltas.length > 0 ? epochDeltas.reduce((a, b) => a + b, 0) / epochDeltas.length : 0;
+
+  let bottleneckDiagnosis = 'Single checkpoint (run with multiple k & epochs to diagnose scaling).';
+  if (kValues.length >= 2 || epochValues.length >= 2) {
+    if (deltaFromEpochs < -0.04) {
+      bottleneckDiagnosis =
+        'Overfitting with extra epochs: more study passes hurt Tier 1 accuracy (shortcut memorization).';
+    } else if (deltaFromData > deltaFromEpochs + 0.05) {
+      bottleneckDiagnosis =
+        'Data-limited (k): adding examples helps much more than adding training epochs.';
+    } else if (deltaFromEpochs > deltaFromData + 0.05) {
+      bottleneckDiagnosis =
+        'Practice-limited (epochs): extra training passes help more than adding more examples.';
+    } else if (deltaFromData > 0.03 && deltaFromEpochs > 0.03) {
+      bottleneckDiagnosis = 'Balanced scaling: improves with both more examples (k) and more epochs.';
+    } else {
+      bottleneckDiagnosis =
+        'Architecture-limited: neither more examples nor more epochs substantially raises Tier 1.';
+    }
+  }
+
+  return {
+    kValues,
+    epochValues,
+    cells,
+    deltaFromData: Number(deltaFromData.toFixed(4)),
+    deltaFromEpochs: Number(deltaFromEpochs.toFixed(4)),
+    bottleneckDiagnosis,
+  };
 }

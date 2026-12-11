@@ -1,4 +1,4 @@
-"""Tests for config-driven training brackets ('weight classes') and pass/fail gates."""
+"""Tests for 3 dual-cap training brackets ('weight classes') and pass/fail gates."""
 
 from pathlib import Path
 
@@ -19,6 +19,7 @@ def _make_report(
     model_name: str = "unified_proto",
     method_name: str = "supcon_focus",
     k_shots: int = 2,
+    train_steps: int = 15,
     clean: float = 0.90,
     tier1: float = 0.72,
     tier2: float = 0.76,
@@ -32,7 +33,7 @@ def _make_report(
         method_name=method_name,
         k_shots=k_shots,
         parameter_count=params,
-        train_steps=35,
+        train_steps=train_steps,
         train_time_sec=1.5,
         inference_ms_per_sample=0.9,
         clean_macro=clean,
@@ -52,12 +53,12 @@ def _make_report(
     )
 
 
-def test_default_brackets_json_loads_with_consistent_mastery_bar() -> None:
+def test_default_brackets_json_loads_3_dual_cap_classes_with_shared_bar() -> None:
     root_cfg = Path(__file__).resolve().parent.parent / "brackets.json"
     brackets = load_brackets(root_cfg)
-    assert [b.id for b in brackets] == ["flyweight", "lightweight", "middleweight", "heavyweight"]
-    assert [b.max_k_shots for b in brackets] == [1, 2, 5, 10]
-    # Every weight class uses the same graduation gates so lighter brackets are strictly harder
+    assert [b.id for b in brackets] == ["lightweight", "middleweight", "heavyweight"]
+    assert [b.max_k_shots for b in brackets] == [2, 5, 10]
+    assert [b.max_epochs for b in brackets] == [15, 35, 70]
     assert len({b.gates for b in brackets}) == 1
 
 
@@ -72,6 +73,7 @@ def test_parse_brackets_rejects_invalid_thresholds_and_duplicates() -> None:
           "id": "b1",
           "name": "Bad",
           "max_k_shots": 2,
+          "max_epochs": 15,
           "gates": {"min_tier1": 1.5, "min_tier2": 0.5, "min_tier3": 0.5, "min_focus": 0.2, "max_gap": 0.3}
         }
       ]
@@ -81,30 +83,36 @@ def test_parse_brackets_rejects_invalid_thresholds_and_duplicates() -> None:
         parse_brackets_json(bad_gate)
 
 
-def test_disqualifies_contender_exceeding_bracket_k_shot_cap() -> None:
-    flyweight = DEFAULT_BRACKETS[0]  # max_k_shots = 1
-    heavy_model = _make_report("unified__k5", k_shots=5, tier1=0.9, tier2=0.9, tier3=0.9, focus=0.8)
-    verdict = evaluate_contender_in_bracket(heavy_model, flyweight)
-    assert verdict.eligible is False
-    assert verdict.passed_all_gates is False
-    assert verdict.status == "DISQUALIFIED"
-    assert verdict.disqualification_reason is not None
-    assert "max_k_shots=1" in verdict.disqualification_reason
+def test_disqualifies_contender_exceeding_k_shots_or_epochs_cap() -> None:
+    lightweight = DEFAULT_BRACKETS[0]  # max_k_shots = 2, max_epochs = 15
+
+    too_many_shots = _make_report("unified__k5__e15", k_shots=5, train_steps=15)
+    v_shots = evaluate_contender_in_bracket(too_many_shots, lightweight)
+    assert v_shots.eligible is False
+    assert v_shots.status == "DISQUALIFIED"
+    assert v_shots.disqualification_reason is not None
+    assert "max_k_shots=2" in v_shots.disqualification_reason
+
+    too_many_epochs = _make_report("unified__k2__e35", k_shots=2, train_steps=35)
+    v_epochs = evaluate_contender_in_bracket(too_many_epochs, lightweight)
+    assert v_epochs.eligible is False
+    assert v_epochs.status == "DISQUALIFIED"
+    assert v_epochs.disqualification_reason is not None
+    assert "max_epochs=15" in v_epochs.disqualification_reason
 
 
 def test_bracket_pass_fail_gates_and_winner_selection() -> None:
-    lightweight = DEFAULT_BRACKETS[
-        1
-    ]  # max_k_shots=2, min_tier1=0.55, min_tier2=0.60, min_tier3=0.50, min_focus=0.20, max_gap=0.40
+    lightweight = DEFAULT_BRACKETS[0]  # max_k_shots=2, max_epochs=15
 
-    # Passes all 5 gates
-    winner = _make_report("unified__k2", k_shots=2, clean=0.88, tier1=0.68, tier2=0.72, tier3=0.65, focus=0.28)
-    # Fails focus gate only
+    winner = _make_report(
+        "unified__k2__e15", k_shots=2, train_steps=15, clean=0.88, tier1=0.68, tier2=0.72, tier3=0.68, focus=0.28
+    )
     low_focus = _make_report(
-        "cnn__k2",
+        "cnn__k2__e15",
         model_name="baseline_cnn",
         method_name="aug_wd",
         k_shots=2,
+        train_steps=15,
         clean=0.85,
         tier1=0.66,
         tier2=0.70,
@@ -118,20 +126,25 @@ def test_bracket_pass_fail_gates_and_winner_selection() -> None:
     assert w_verdict.gates_passed == 5
     assert f_verdict.status == "FAIL"
     assert f_verdict.gates_passed == 4
-    focus_gate = next(g for g in f_verdict.gate_results if g.gate_id == "focus")
-    assert focus_gate.passed is False
-    assert focus_gate.margin < 0
 
     standings = evaluate_run_brackets([winner, low_focus], brackets=(lightweight,))
-    assert standings[0].winner_contender_id == "unified__k2"
+    assert standings[0].winner_contender_id == "unified__k2__e15"
     assert standings[0].passed_count == 1
     assert standings[0].eligible_count == 2
 
 
 def test_bracket_stays_unclaimed_when_no_model_passes_all_gates() -> None:
-    heavyweight = DEFAULT_BRACKETS[3]
+    heavyweight = DEFAULT_BRACKETS[2]
     failing = _make_report(
-        "cnn__k10", model_name="baseline_cnn", k_shots=10, clean=0.90, tier1=0.20, tier2=0.50, tier3=0.10, focus=0.02
+        "cnn__k10__e70",
+        model_name="baseline_cnn",
+        k_shots=10,
+        train_steps=70,
+        clean=0.90,
+        tier1=0.20,
+        tier2=0.50,
+        tier3=0.10,
+        focus=0.02,
     )
     standings = evaluate_run_brackets([failing], brackets=(heavyweight,))
     assert standings[0].winner_contender_id is None

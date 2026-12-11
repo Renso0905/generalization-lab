@@ -75,6 +75,17 @@ class BaselineCNN(LabModel):
             nn.ReLU(inplace=True),
             nn.Linear(embed_dim, 1),
         )
+        # Separate directional relational heads (naturally susceptible to Reversal Curse & transitivity failure)
+        self.mutual_head = nn.Sequential(
+            nn.Linear(embed_dim * 2, embed_dim),
+            nn.ReLU(inplace=True),
+            nn.Linear(embed_dim, 1),
+        )
+        self.combinatorial_head = nn.Sequential(
+            nn.Linear(embed_dim * 2, embed_dim),
+            nn.ReLU(inplace=True),
+            nn.Linear(embed_dim, 1),
+        )
 
         self.register_buffer("novelty_threshold", torch.tensor(0.45))
 
@@ -151,10 +162,24 @@ class BaselineCNN(LabModel):
         )
 
     def forward_matching(self, sample: torch.Tensor, choices: torch.Tensor) -> MatchingOutput:
+        return self._forward_pair_head(self.matching_head, sample, choices)
+
+    def forward_mutual(self, sample: torch.Tensor, choices: torch.Tensor) -> MatchingOutput:
+        return self._forward_pair_head(self.mutual_head, sample, choices)
+
+    def forward_combinatorial(self, sample: torch.Tensor, choices: torch.Tensor) -> MatchingOutput:
+        return self._forward_pair_head(self.combinatorial_head, sample, choices)
+
+    def _forward_pair_head(
+        self,
+        head: nn.Module,
+        sample: torch.Tensor,
+        choices: torch.Tensor,
+    ) -> MatchingOutput:
         b, n, c, h, w = choices.shape
         s_emb = self.encode_embedding(sample).unsqueeze(1).expand(-1, n, -1)
         c_emb = self.encode_embedding(choices.reshape(b * n, c, h, w)).reshape(b, n, -1)
-        scores = self.matching_head(torch.cat([s_emb, c_emb], dim=-1)).squeeze(-1)
+        scores = head(torch.cat([s_emb, c_emb], dim=-1)).squeeze(-1)
         probs = F.softmax(scores, dim=-1)
         novelty = 1.0 - probs.max(dim=-1).values
         return MatchingOutput(

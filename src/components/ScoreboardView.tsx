@@ -1,11 +1,12 @@
 import { useState } from 'react';
 
 import {
-  contendersAtKShot,
+  contendersAtSlice,
   formatContenderLabel,
   formatGeneralizationShift,
   formatPercent,
   generalizationProbeRate,
+  getEpochCheckpoints,
 } from '../lib/analytics';
 import type { ContenderReport, RunSummary } from '../lib/types';
 import { ModelReportCard } from './ModelReportCard';
@@ -23,34 +24,74 @@ function gapClass(gap: number): string {
 }
 
 export function ScoreboardView({ run, selectedK, onSelectK }: ScoreboardViewProps) {
-  const rows: ContenderReport[] = contendersAtKShot(run, selectedK);
+  const epochOptions = getEpochCheckpoints(run);
+  const [selectedEpoch, setSelectedEpoch] = useState<number>(Math.max(...epochOptions));
+  const activeEpoch = epochOptions.includes(selectedEpoch)
+    ? selectedEpoch
+    : Math.max(...epochOptions);
+
+  const rows: ContenderReport[] = contendersAtSlice(run, selectedK, activeEpoch);
   const [selectedId, setSelectedId] = useState<string>('');
 
   const selectedModel =
-    rows.find((r) => r.contender_id === selectedId) ?? rows[0];
+    run.contenders.find((r) => r.contender_id === selectedId) ?? rows[0];
 
   const handleSelectK = (k: number) => {
     onSelectK(k);
     setSelectedId('');
   };
 
+  const handleSelectEpoch = (ep: number) => {
+    setSelectedEpoch(ep);
+    setSelectedId('');
+  };
+
+  const handlePickCheckpoint = (contenderId: string) => {
+    const found = run.contenders.find((r) => r.contender_id === contenderId);
+    if (found) {
+      onSelectK(found.k_shots);
+      setSelectedEpoch(found.train_steps);
+      setSelectedId(found.contender_id);
+    }
+  };
+
   return (
     <section aria-label="Generalization Scoreboard">
-      <div className="shot-switcher" role="group" aria-label="Training examples per concept">
-        <span className="hero-stat-label">Training shots (k):</span>
-        {run.k_shots.map((k) => (
-          <button
-            key={k}
-            type="button"
-            className={`shot-pill ${k === selectedK ? 'active' : ''}`}
-            onClick={() => handleSelectK(k)}
-          >
-            k={k}
-          </button>
-        ))}
+      <div className="slice-bar">
+        <div className="shot-switcher" role="group" aria-label="Training examples per concept">
+          <span className="hero-stat-label">Examples (k):</span>
+          {run.k_shots.map((k) => (
+            <button
+              key={k}
+              type="button"
+              className={`shot-pill ${k === selectedK ? 'active' : ''}`}
+              onClick={() => handleSelectK(k)}
+            >
+              k={k}
+            </button>
+          ))}
+        </div>
+
+        {epochOptions.length > 1 && (
+          <div className="shot-switcher" role="group" aria-label="Training epoch checkpoints">
+            <span className="hero-stat-label">Epochs:</span>
+            {epochOptions.map((ep) => (
+              <button
+                key={ep}
+                type="button"
+                className={`shot-pill ${ep === activeEpoch ? 'active' : ''}`}
+                onClick={() => handleSelectEpoch(ep)}
+              >
+                {ep} ep
+              </button>
+            ))}
+          </div>
+        )}
       </div>
 
-      <h2 className="section-heading">All Models at k={selectedK} — Click Any Model to Inspect</h2>
+      <h2 className="section-heading">
+        All Models at k={selectedK}, {activeEpoch} Epochs — Click Any Model to Inspect
+      </h2>
       <p className="section-note">
         <strong>Baseline (Clean)</strong> = same backgrounds/doors as training.{' '}
         <strong>Generalization Drop</strong> = change from Baseline to swapped-background Tier 1 (closer to 0% = less cheating).{' '}
@@ -74,7 +115,9 @@ export function ScoreboardView({ run, selectedK, onSelectK }: ScoreboardViewProp
           </thead>
           <tbody>
             {rows.map((row) => {
-              const isSelected = selectedModel?.contender_id === row.contender_id;
+              const isSelected =
+                selectedModel?.model_name === row.model_name &&
+                selectedModel?.method_name === row.method_name;
               return (
                 <tr
                   key={row.contender_id}
@@ -109,7 +152,13 @@ export function ScoreboardView({ run, selectedK, onSelectK }: ScoreboardViewProp
         </table>
       </div>
 
-      {selectedModel && <ModelReportCard model={selectedModel} />}
+      {selectedModel && (
+        <ModelReportCard
+          run={run}
+          model={selectedModel}
+          onSelectCheckpoint={handlePickCheckpoint}
+        />
+      )}
     </section>
   );
 }

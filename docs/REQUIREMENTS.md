@@ -20,6 +20,8 @@ Every task trains exclusively on its own dedicated concept set (zero concept ove
 | 3 | **Mand (Door & Keys)** | 1 door+lock image -> requested key label (or `UNKNOWN`) | Lock styles/colors (`silver`, `gold`, `red`, `blue`) | Dedicated door color/style per lock (e.g., silver lock on brown door) |
 | 4 | **VP-MTS Tracking** | Sequence of 4 frames -> target `(x, y)` center on final frame | Basic shapes (`circle`, `square`, `triangle`, `star`) | Moving target over arena background with static distractors |
 | 5 | **VP-MTS Matching (Array of 3)** | 1 sample image + 3 choice images -> matching index `{0, 1, 2}` (or `UNKNOWN`) | Vehicles (`car`, `truck`, `plane`, `boat`) | Sample and target share background in training; progresses identical -> non-identical exemplars |
+| 6 | **Mutual Entailment (Letters, Array of 3)** | 1 letter card + 3 choice letter cards -> relational match (Option A MET: `A<->B`, `E<->F` both ways; `C->D`, `G->H` one-way) | Visual letter cards (`A-H`, novel `Z`) | Related pair shares background during training; Tier 1 tests derived reverse (`D=?->C`, `H=?->G`) with trap distractors |
+| 7 | **Combinatorial Entailment (Numbers, Array of 3)** | 1 number card + 3 choice number cards -> derived equivalence match (Option A MET: `1<->2<->3` triangle; `4->5->6`, `7->8->9` adjacent only) | Visual number cards (`1-9`, novel `0`) | Related chain shares background during training; Tier 1 tests derived `C=A` (`6=?->4`, `9=?->7`) with trap distractors |
 
 ## 2. The 3 Tiers of Generalization
 
@@ -44,7 +46,7 @@ Every model/method is evaluated side-by-side on:
 2. **Cheating Heatmaps + Focus Score:** Grad-CAM (and gradient saliency fallback) heatmaps plus an automatic **Focus Score** measuring the percentage of positive attribution landing inside the exact ground-truth object/lock mask vs. the background/door.
 3. **Information Efficiency:** Performance across few-shot training budgets `k in {1, 2, 5, 10}` examples per concept.
 4. **Processing Efficiency:** Trainable parameter count, training steps, wall-clock training time, and median inference latency (ms/sample).
-5. **Training Weight-Class Brackets (`brackets.json`):** Config-driven divisions capped by training examples per concept (`Flyweight k<=1`, `Lightweight k<=2`, `Middleweight k<=5`, `Heavyweight k<=10`, editable via `brackets.json` or `--brackets-config`), each enforcing explicit pass/fail generalization gates (`min_tier1`, `min_tier2`, `min_tier3`, `min_focus`, `max_gap`) so models compete fairly within their data budget and can only claim a bracket title by clearing all gates.
+5. **Dual-Cap Training Weight-Class Brackets (`brackets.json`):** Three config-driven divisions capped by both training examples (`k`) and training passes (`epochs`)—`Lightweight (k<=2, <=15 epochs)`, `Middleweight (k<=5, <=35 epochs)`, and `Heavyweight (k<=10, <=70 epochs)`—all sharing the same 5 graduation gates (`min_tier1`, `min_tier2`, `min_tier3`, `min_focus`, `max_gap`). All 9 `(k x epochs)` combinations are evaluated via single-pass continuous epoch checkpointing to diagnose data-limited vs. practice-limited vs. overfitting regimes.
 
 ## 4. Curated Real/Clipart Asset Support
 
