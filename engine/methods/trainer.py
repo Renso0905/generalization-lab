@@ -707,7 +707,7 @@ def _train_mask_free_episodic(
         match_chunks = _split_chunks(match_samples.size(0), n_batches)
         ep_chunks = _split_chunks(ep_all_samples.size(0), n_batches)
 
-        # Build one mask-free recomposed episodic memory bank for this epoch (all training pairs, no shift jitter)
+        # Build one mask-free recomposed unified memory bank for this epoch (clean RGB, no shift jitter)
         with torch.no_grad():
             ep_mem_s, _, _ = recompose_mask_free(
                 ep_all_samples, ep_all_sfg, ep_all_sval, scene_bg_bank, swap_prob=0.80, allow_hflip=False, max_shift=0
@@ -717,6 +717,24 @@ def _train_mask_free_episodic(
             ep_t_val_raw = ep_all_cval[torch.arange(ep_all_cval.size(0), device=dev), ep_all_targets]
             ep_mem_t, _, _ = recompose_mask_free(
                 ep_t_raw, ep_t_fg_raw, ep_t_val_raw, scene_bg_bank, swap_prob=0.80, allow_hflip=False, max_shift=0
+            )
+            mem_tact_imgs, _, _ = recompose_mask_free(
+                tact_imgs, tact_fg, tact_valid, scene_bg_bank, swap_prob=0.80, allow_hflip=False, max_shift=0
+            )
+            list_t_all_raw = list_choices[torch.arange(list_choices.size(0), device=dev), list_target]
+            list_t_all_fg = list_cfg[torch.arange(list_cfg.size(0), device=dev), list_target]
+            list_t_all_val = list_cvalid[torch.arange(list_cvalid.size(0), device=dev), list_target]
+            mem_list_imgs, _, _ = recompose_mask_free(
+                list_t_all_raw,
+                list_t_all_fg,
+                list_t_all_val,
+                scene_bg_bank,
+                swap_prob=0.80,
+                allow_hflip=False,
+                max_shift=0,
+            )
+            mem_mand_imgs, _, _ = recompose_mask_free(
+                mand_imgs, mand_fg, mand_valid, door_bg_bank, swap_prob=0.80, allow_hflip=False, max_shift=0
             )
 
         for b_idx in range(n_batches):
@@ -729,23 +747,40 @@ def _train_mask_free_episodic(
             mai = match_chunks[b_idx % len(match_chunks)]
             epi = ep_chunks[b_idx % len(ep_chunks)]
 
-            # 1. Tact
+            # 1. Tact (natural objects: keep true RGB so fruit/animal/object cues stay intact)
             t_in, t_fg, t_val = recompose_mask_free(
-                tact_imgs[ti], tact_fg[ti], tact_valid[ti], scene_bg_bank, swap_prob=0.95, allow_hflip=True, max_shift=4
+                tact_imgs[ti],
+                tact_fg[ti],
+                tact_valid[ti],
+                scene_bg_bank,
+                swap_prob=0.95,
+                allow_hflip=True,
+                max_shift=4,
             )
             tact_out = model.forward_tact(t_in)
             loss_tact = F.cross_entropy(tact_out.global_logits, tact_cidx[ti])
 
-            # 2. Listener
+            # 2. Listener (natural objects: keep true RGB)
             l_in, l_fg, l_val = recompose_choices_mask_free(
-                list_choices[li], list_cfg[li], list_cvalid[li], scene_bg_bank, swap_prob=0.95, allow_hflip=True
+                list_choices[li],
+                list_cfg[li],
+                list_cvalid[li],
+                scene_bg_bank,
+                swap_prob=0.95,
+                allow_hflip=True,
             )
             list_out = model.forward_listener(l_in, list_qidx[li])
             loss_listener = F.cross_entropy(list_out.choice_logits, list_target[li])
 
-            # 3. Mand
+            # 3. Mand (color-defined: NEVER jitter foreground color!)
             m_in, m_fg, m_val = recompose_mask_free(
-                mand_imgs[mi], mand_fg[mi], mand_valid[mi], door_bg_bank, swap_prob=0.95, allow_hflip=False, max_shift=4
+                mand_imgs[mi],
+                mand_fg[mi],
+                mand_valid[mi],
+                door_bg_bank,
+                swap_prob=0.95,
+                allow_hflip=False,
+                max_shift=4,
             )
             mand_out = model.forward_mand(m_in)
             loss_mand = F.cross_entropy(mand_out.key_logits, mand_kidx[mi])
@@ -754,7 +789,7 @@ def _train_mask_free_episodic(
             track_out = model.forward_tracking(track_frames[tri])
             loss_tracking = F.smooth_l1_loss(track_out.pred_center, track_centers[tri]) * 5.0
 
-            # 5. Matching
+            # 5. Matching (keep clean RGB so color_head trains accurately without extra pass)
             ms_in, ms_fg, ms_val = recompose_mask_free(
                 match_samples[mai],
                 match_sfg[mai],
@@ -765,12 +800,18 @@ def _train_mask_free_episodic(
                 max_shift=4,
             )
             mc_in, _, _ = recompose_choices_mask_free(
-                match_choices[mai], match_cfg[mai], match_cvalid[mai], scene_bg_bank, swap_prob=0.95, allow_hflip=True
+                match_choices[mai],
+                match_cfg[mai],
+                match_cvalid[mai],
+                scene_bg_bank,
+                swap_prob=0.95,
+                allow_hflip=True,
             )
             match_out = model.forward_matching(ms_in, mc_in)
             loss_matching = F.cross_entropy(match_out.choice_logits, match_target[mai])
 
-            # 6 & 7. Mutual + Combinatorial mini-batch (no hflip so glyphs stay oriented!)
+            # 6 & 7. Mutual + Combinatorial glyphs (keep true RGB during training for full ETF convergence)
+            glyph_cj = 0.0
             eps_in, eps_fg, eps_val = recompose_mask_free(
                 ep_all_samples[epi],
                 ep_all_sfg[epi],
@@ -779,9 +820,16 @@ def _train_mask_free_episodic(
                 swap_prob=0.95,
                 allow_hflip=False,
                 max_shift=4,
+                fg_color_jitter_prob=glyph_cj,
             )
             epc_in, epc_fg, epc_val = recompose_choices_mask_free(
-                ep_all_choices[epi], ep_all_cfg[epi], ep_all_cval[epi], scene_bg_bank, swap_prob=0.95, allow_hflip=False
+                ep_all_choices[epi],
+                ep_all_cfg[epi],
+                ep_all_cval[epi],
+                scene_bg_bank,
+                swap_prob=0.95,
+                allow_hflip=False,
+                fg_color_jitter_prob=glyph_cj,
             )
             ep_tb = ep_all_targets[epi]
 
@@ -832,10 +880,21 @@ def _train_mask_free_episodic(
                 dim=0,
             )
 
+            # True-RGB rows of all_imgs for color_head (all rows during warmup; excludes color-jittered glyphs after)
+            if glyph_cj > 0.0:
+                n_rgb_rows = (
+                    t_in.size(0) + list_t_imgs.size(0) + m_in.size(0) + ms_in.size(0) + track_frames[tri, -1].size(0)
+                )
+                color_valid_mask = torch.zeros(all_imgs.size(0), device=dev, dtype=torch.bool)
+                color_valid_mask[:n_rgb_rows] = True
+            else:
+                color_valid_mask = torch.ones(all_imgs.size(0), device=dev, dtype=torch.bool)
+
             aux_batch: dict[str, torch.Tensor] = {
                 "all_concept_imgs": all_imgs,
                 "all_concept_labels": all_labels,
                 "all_color_labels": all_colors,
+                "color_valid_mask": color_valid_mask,
                 "self_fg_maps": all_self_fg,
                 "self_fg_valid": all_self_valid,
                 "ep_samples": eps_in,
@@ -848,6 +907,12 @@ def _train_mask_free_episodic(
                 "ep_mem_left_cids": ep_all_scids,
                 "ep_mem_right_cids": ep_all_tcids,
                 "ep_query_slot_idx": epi,
+                "mem_tact_imgs": mem_tact_imgs,
+                "mem_tact_cids": tact_cidx,
+                "mem_list_imgs": mem_list_imgs,
+                "mem_list_cids": list_qidx,
+                "mem_mand_imgs": mem_mand_imgs,
+                "mem_mand_cids": mand_cidx,
                 "epoch_idx": torch.tensor(epoch_idx, device=dev),
                 "total_epochs": torch.tensor(total_epochs, device=dev),
             }
@@ -861,7 +926,9 @@ def _train_mask_free_episodic(
                 + model.compute_auxiliary_loss(aux_batch)
             )
 
-            # Mask-free two-view supervised contrastive invariance on this mini-batch
+            # Mask-free two-view supervised contrastive invariance:
+            # Arbitrary-color glyphs (Mutual/Combinatorial) get 30% foreground color jitter;
+            # Natural objects (Tact/Listener/Matching) and Mand locks keep true RGB (0.0)!
             sc_raw_list = list_choices[li][torch.arange(li.size(0), device=dev), l_tb]
             sc_raw_list_fg = list_cfg[li][torch.arange(li.size(0), device=dev), l_tb]
             sc_raw_list_val = list_cvalid[li][torch.arange(li.size(0), device=dev), l_tb]
@@ -870,34 +937,58 @@ def _train_mask_free_episodic(
             sc_raw_ept_fg = ep_all_cfg[epi][torch.arange(epi.size(0), device=dev), ep_tb]
             sc_raw_ept_val = ep_all_cval[epi][torch.arange(epi.size(0), device=dev), ep_tb]
 
-            sc_imgs_b = torch.cat(
-                [tact_imgs[ti], sc_raw_list, mand_imgs[mi], match_samples[mai], ep_all_samples[epi], sc_raw_ept],
-                dim=0,
-            )
-            sc_fg_b = torch.cat(
-                [tact_fg[ti], sc_raw_list_fg, mand_fg[mi], match_sfg[mai], ep_all_sfg[epi], sc_raw_ept_fg],
-                dim=0,
-            )
-            sc_val_b = torch.cat(
-                [tact_valid[ti], sc_raw_list_val, mand_valid[mi], match_svalid[mai], ep_all_sval[epi], sc_raw_ept_val],
-                dim=0,
-            )
+            sc_rgb_imgs = torch.cat([tact_imgs[ti], sc_raw_list, match_samples[mai]], dim=0)
+            sc_rgb_fg = torch.cat([tact_fg[ti], sc_raw_list_fg, match_sfg[mai]], dim=0)
+            sc_rgb_val = torch.cat([tact_valid[ti], sc_raw_list_val, match_svalid[mai]], dim=0)
+
+            sc_glyph_imgs = torch.cat([ep_all_samples[epi], sc_raw_ept], dim=0)
+            sc_glyph_fg = torch.cat([ep_all_sfg[epi], sc_raw_ept_fg], dim=0)
+            sc_glyph_val = torch.cat([ep_all_sval[epi], sc_raw_ept_val], dim=0)
+
             sc_lbl_b = torch.cat(
-                [tact_cidx[ti], list_qidx[li], mand_cidx[mi], match_cidx[mai], ep_all_scids[epi], ep_all_tcids[epi]],
+                [tact_cidx[ti], list_qidx[li], match_cidx[mai], ep_all_scids[epi], ep_all_tcids[epi], mand_cidx[mi]],
                 dim=0,
             )
-            v1, _, _ = recompose_mask_free(
-                sc_imgs_b, sc_fg_b, sc_val_b, scene_bg_bank, swap_prob=0.90, allow_hflip=False
+            v1_n, _, _ = recompose_mask_free(
+                sc_rgb_imgs, sc_rgb_fg, sc_rgb_val, scene_bg_bank, swap_prob=0.90, allow_hflip=False
             )
-            v2, _, _ = recompose_mask_free(
-                sc_imgs_b, sc_fg_b, sc_val_b, scene_bg_bank, swap_prob=0.90, allow_hflip=False
+            v2_n, _, _ = recompose_mask_free(
+                sc_rgb_imgs, sc_rgb_fg, sc_rgb_val, scene_bg_bank, swap_prob=0.90, allow_hflip=False
             )
+            v1_g, _, _ = recompose_mask_free(
+                sc_glyph_imgs,
+                sc_glyph_fg,
+                sc_glyph_val,
+                scene_bg_bank,
+                swap_prob=0.90,
+                allow_hflip=False,
+                fg_color_jitter_prob=glyph_cj,
+            )
+            v2_g, _, _ = recompose_mask_free(
+                sc_glyph_imgs,
+                sc_glyph_fg,
+                sc_glyph_val,
+                scene_bg_bank,
+                swap_prob=0.90,
+                allow_hflip=False,
+                fg_color_jitter_prob=glyph_cj,
+            )
+            v1_m, _, _ = recompose_mask_free(
+                mand_imgs[mi], mand_fg[mi], mand_valid[mi], door_bg_bank, swap_prob=0.90, allow_hflip=False
+            )
+            v2_m, _, _ = recompose_mask_free(
+                mand_imgs[mi], mand_fg[mi], mand_valid[mi], door_bg_bank, swap_prob=0.90, allow_hflip=False
+            )
+            v1 = torch.cat([v1_n, v1_g, v1_m], dim=0)
+            v2 = torch.cat([v2_n, v2_g, v2_m], dim=0)
             emb_sc = torch.cat([model.encode_embedding(v1), model.encode_embedding(v2)], dim=0)
             loss_sc = _supervised_contrastive_loss(emb_sc, torch.cat([sc_lbl_b, sc_lbl_b], dim=0), temp=0.14)
             loss = loss + 0.7 * loss_sc
 
             loss.backward()
-            torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=2.0)
+            # Clip each param group independently so compact episodic routing scalars never starve CNN gradients
+            for grp_idx, grp in enumerate(optimizer.param_groups):
+                torch.nn.utils.clip_grad_norm_(grp["params"], max_norm=2.0 if grp_idx == 0 else 5.0)
             optimizer.step()
             scheduler.step()
 

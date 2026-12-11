@@ -214,8 +214,13 @@ def recompose_mask_free(
     swap_prob: float = 0.80,
     allow_hflip: bool = False,
     max_shift: int = 8,
+    fg_color_jitter_prob: float = 0.0,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Augment raw training images using ONLY self-discovered foreground maps and background bank.
+
+    When fg_color_jitter_prob > 0 (used on shape-defined tasks ONLY, never Mand or color_head),
+    applies random foreground channel permutation or luminance grayscale BEFORE background blending
+    so the Ventral encoder learns 2D stroke/object shape instead of taking hue shortcuts.
 
     Returns aligned (aug_images, aug_p_fg, aug_has_fg).
     """
@@ -224,6 +229,26 @@ def recompose_mask_free(
     out = images.clone()
     out_fg = p_fg.clone()
     out_valid = has_fg.clone()
+
+    # Optional selective foreground hue/grayscale jitter (forces shape-over-color invariance!)
+    if fg_color_jitter_prob > 0.0:
+        do_cj = torch.rand((b,), device=device) < fg_color_jitter_prob
+        if bool(do_cj.any()):
+            do_gray = (torch.rand((b,), device=device) < 0.45) & do_cj
+            do_hue = do_cj & (~do_gray)
+            if bool(do_gray.any()):
+                luma = (0.299 * out[:, 0:1] + 0.587 * out[:, 1:2] + 0.114 * out[:, 2:3]).expand(-1, 3, -1, -1)
+                # Preserve contrast while stripping hue completely
+                out = torch.where(do_gray.view(b, 1, 1, 1), luma, out)
+            if bool(do_hue.any()):
+                # Random RGB channel permutation + mild per-channel gain per batch
+                perm_idx = torch.randperm(3, device=device)
+                if perm_idx.tolist() == [0, 1, 2]:
+                    perm_idx = torch.tensor([1, 2, 0], device=device)
+                permuted = out[:, perm_idx]
+                gain = torch.empty((b, 3, 1, 1), device=device).uniform_(0.78, 1.22)
+                jittered = (permuted * gain).clamp(0.0, 1.0)
+                out = torch.where(do_hue.view(b, 1, 1, 1), jittered, out)
 
     if swap_prob > 0.0 and bool(out_valid.any()):
         do_swap = (torch.rand((b,), device=device) < swap_prob) & out_valid
@@ -301,6 +326,7 @@ def recompose_choices_mask_free(
     swap_prob: float = 0.80,
     allow_hflip: bool = False,
     max_shift: int = 4,
+    fg_color_jitter_prob: float = 0.0,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     b, n, c, h, w = choices.shape
     aug_c, aug_fg, aug_v = recompose_mask_free(
@@ -311,5 +337,6 @@ def recompose_choices_mask_free(
         swap_prob=swap_prob,
         allow_hflip=allow_hflip,
         max_shift=max_shift,
+        fg_color_jitter_prob=fg_color_jitter_prob,
     )
     return aug_c.reshape(b, n, c, h, w), aug_fg.reshape(b, n, h, w), aug_v.reshape(b, n)
