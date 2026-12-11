@@ -305,20 +305,23 @@ export function formatGateMargin(gate: BracketGateResult): string {
 
 /**
  * Generalization Probe success rate: percentage of Tier 1 shortcut-trap 3-choice array probes
- * (Listener, Matching, Mutual, Combinatorial) that the model answered correctly.
+ * (Listener, Matching, plus Mutual & Combinatorial when present) that the model answered correctly.
+ * Returns null if either core probe task (listener or matching) is missing—never infers success
+ * from (1 - trap_capture_rate), since a model can score 0% while avoiding the trap distractor.
  */
-export function generalizationProbeRate(row: ContenderReport): number {
-  const probeTasks = ['listener', 'matching', 'mutual', 'combinatorial'];
-  const vals: number[] = [];
-  for (const key of probeTasks) {
+export function generalizationProbeRate(row: ContenderReport): number | null {
+  const listener = row.tier1_by_task?.listener;
+  const matching = row.tier1_by_task?.matching;
+  if (typeof listener !== 'number' || typeof matching !== 'number') {
+    return null;
+  }
+  const vals = [listener, matching];
+  for (const key of ['mutual', 'combinatorial'] as const) {
     const v = row.tier1_by_task?.[key];
     if (typeof v === 'number') vals.push(v);
   }
-  if (vals.length > 0) {
-    const mean = vals.reduce((acc, v) => acc + v, 0) / vals.length;
-    return Number(mean.toFixed(4));
-  }
-  return Number((1 - row.trap_capture_rate).toFixed(4));
+  const mean = vals.reduce((acc, v) => acc + v, 0) / vals.length;
+  return Number(mean.toFixed(4));
 }
 
 export function formatGeneralizationShift(gap: number): string {

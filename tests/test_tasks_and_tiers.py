@@ -44,15 +44,21 @@ def test_tier3_cross_task_transfer_uses_cross_domain_stimuli() -> None:
     assert all(0 <= e.key_index < 4 for e in suites.tier3_cross_to_mand)
 
     # Tasks 6 & 7: Mutual Entailment (Letters) and Combinatorial Entailment (Numbers)
-    # Tier 1 Mutual tests ONLY reversed held-out pairs (D->C, H->G) with background trap distractors
+    # Tier 1 Mutual tests ONLY reversed held-out pairs (D->C, H->G) with exact sample_bg trap distractors
     mutual_t1_pairs = {(e.sample_concept_id, e.target_concept_id) for e in suites.tier1_mutual}
     assert mutual_t1_pairs == {("letter_d", "letter_c"), ("letter_h", "letter_g")}
-    assert all(e.trap_index is not None and e.trap_index != e.target_index for e in suites.tier1_mutual)
+    for e in suites.tier1_mutual:
+        assert e.trap_index is not None and e.trap_index != e.target_index
+        assert e.choice_confounders[e.trap_index] == e.sample_confounder
+        assert e.choice_confounders[e.target_index] != e.sample_confounder
 
-    # Tier 1 Combinatorial tests ONLY derived C=A jumps (6->4, 9->7) with background trap distractors
+    # Tier 1 Combinatorial tests ONLY derived C=A jumps (6->4, 9->7) with exact sample_bg trap distractors
     comb_t1_pairs = {(e.sample_concept_id, e.target_concept_id) for e in suites.tier1_combinatorial}
     assert comb_t1_pairs == {("num_6", "num_4"), ("num_9", "num_7")}
-    assert all(e.trap_index is not None and e.trap_index != e.target_index for e in suites.tier1_combinatorial)
+    for e in suites.tier1_combinatorial:
+        assert e.trap_index is not None and e.trap_index != e.target_index
+        assert e.choice_confounders[e.trap_index] == e.sample_confounder
+        assert e.choice_confounders[e.target_index] != e.sample_confounder
 
     # Tier 2 novelty for Tasks 6 & 7 uses unpaired Z and 0
     assert {e.sample_concept_id for e in suites.tier2_mutual} == {"letter_z"}

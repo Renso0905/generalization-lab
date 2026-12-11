@@ -31,7 +31,7 @@ function barTone(value: number): string {
   return 'danger';
 }
 
-function metricValueForCell(cell: ContenderReport, metric: GridMetric): number {
+function metricValueForCell(cell: ContenderReport, metric: GridMetric): number | null {
   if (metric === 'probe') return generalizationProbeRate(cell);
   if (metric === 'tier2') return cell.tier2_abstention_acc;
   if (metric === 'tier3') return cell.tier3_macro;
@@ -140,12 +140,16 @@ export function ModelReportCard({
                           <button
                             type="button"
                             className={`grid-cell-btn ${isActive ? 'active' : ''} ${
-                              val >= 0.65 ? 'strong' : val < 0.35 ? 'weak' : ''
+                              val !== null && val >= 0.65
+                                ? 'strong'
+                                : val !== null && val < 0.35
+                                  ? 'weak'
+                                  : ''
                             }`}
                             onClick={() => onSelectCheckpoint(cell.contender_id)}
                             aria-pressed={isActive}
                           >
-                            {formatPercent(val)}
+                            {val !== null ? formatPercent(val) : 'N/A'}
                           </button>
                         </td>
                       );
@@ -183,7 +187,7 @@ export function ModelReportCard({
         </div>
         <div className="spec-item">
           <dt>Generalization Probe</dt>
-          <dd>{formatPercent(probeRate)}</dd>
+          <dd>{probeRate !== null ? formatPercent(probeRate) : 'Not available'}</dd>
         </div>
         <div className="spec-item">
           <dt>Tier 2 OOD AUROC</dt>

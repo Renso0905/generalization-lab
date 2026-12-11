@@ -131,4 +131,19 @@ describe('Generalization Lab analytics', () => {
     expect(generalizationProbeRate(base)).toBeCloseTo(0.89, 4);
     expect(formatGeneralizationShift(base.generalization_gap)).toBe('-6.0%');
   });
+
+  it('returns null (Not available) for Generalization Probe when listener or matching is missing, even if trap_capture_rate is 0', () => {
+    const allWrongMissingMatching = {
+      ...SAMPLE_RUN_SUMMARY.contenders[0],
+      trap_capture_rate: 0.0, // got every probe wrong by picking the non-trap distractor
+      tier1_by_task: { tact: 0, listener: 0, mand: 0, tracking: 0 },
+    };
+    const allWrongMissingBoth = {
+      ...SAMPLE_RUN_SUMMARY.contenders[0],
+      trap_capture_rate: 0.0,
+      tier1_by_task: {},
+    };
+    expect(generalizationProbeRate(allWrongMissingMatching)).toBeNull();
+    expect(generalizationProbeRate(allWrongMissingBoth)).toBeNull();
+  });
 });

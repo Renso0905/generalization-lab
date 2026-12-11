@@ -140,7 +140,12 @@ export function ScoreboardView({ run, selectedK, onSelectK }: ScoreboardViewProp
                     </span>
                   </td>
                   <td className="num">{formatPercent(row.tier1_macro)}</td>
-                  <td className="num">{formatPercent(generalizationProbeRate(row))}</td>
+                  <td className="num">
+                    {(() => {
+                      const probe = generalizationProbeRate(row);
+                      return probe !== null ? formatPercent(probe) : 'Not available';
+                    })()}
+                  </td>
                   <td className="num">{formatPercent(row.tier2_abstention_acc)}</td>
                   <td className="num">{formatPercent(row.tier3_macro)}</td>
                   <td className="num">{formatPercent(row.mean_focus_score)}</td>

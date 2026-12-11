@@ -110,6 +110,7 @@ class RelationalEpisode:
     task_name: str  # "mutual" or "combinatorial"
     tier: str
     is_novel: bool
+    sample_confounder: str
     choice_concepts: tuple[str, str, str]
     choice_confounders: tuple[str, str, str]
     transfer_tag: str = ""

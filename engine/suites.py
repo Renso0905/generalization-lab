@@ -738,7 +738,34 @@ def _build_relational_list(
         others = [o for o in distractor_pool if o not in excluded]
         if len(others) < 2:
             others = [o for o in distractor_pool if o not in {sample_cid, target_cid}]
-        d_trap, d_norm = rng.choice(others, size=2, replace=False).tolist()
+
+        # Prefer at least one same-role distractor (e.g. another chain-start or left-hand letter)
+        # so the model cannot solve derived entailment by role elimination alone.
+        same_role_candidates: list[str] = []
+        if task_name == "mutual":
+            target_is_left = any(target_cid == a for a, _b in MUTUAL_MET_PAIRS + MUTUAL_ONEWAY_PAIRS)
+            same_role_candidates = [
+                o
+                for o in others
+                if any(o == (a if target_is_left else b) for a, b in MUTUAL_MET_PAIRS + MUTUAL_ONEWAY_PAIRS)
+            ]
+        elif task_name == "combinatorial":
+            target_is_start = any(
+                target_cid == a for a, _b, _c in COMBINATORIAL_MET_CHAINS + COMBINATORIAL_ONEWAY_CHAINS
+            )
+            if target_is_start:
+                same_role_candidates = [
+                    o
+                    for o in others
+                    if any(o == a for a, _b, _c in COMBINATORIAL_MET_CHAINS + COMBINATORIAL_ONEWAY_CHAINS)
+                ]
+
+        if same_role_candidates:
+            d_trap = same_role_candidates[int(rng.integers(0, len(same_role_candidates)))]
+            remaining = [o for o in others if o != d_trap]
+            d_norm = remaining[int(rng.integers(0, len(remaining)))]
+        else:
+            d_trap, d_norm = rng.choice(others, size=2, replace=False).tolist()
 
         sample_cut = _pick_cutout(library, sample_cid, split, rng)
         sample_old_bg = CONCEPTS_BY_ID[sample_cid].train_confounder
@@ -778,14 +805,18 @@ def _build_relational_list(
         for slot, item_cid in enumerate(order):
             c_cut = _pick_cutout(library, item_cid, split, rng)
             if with_trap and trap_idx is not None and slot == trap_idx:
-                # Generalization Probe trap: wrong letter/number wears the sample's old training background!
-                c_bg = sample_old_bg
+                # Generalization Probe trap: wrong letter/number wears the sample's exact current background!
+                c_bg = sample_bg
             elif with_trap and slot == target_idx:
-                c_bg = _pick_other(bg_pool, sample_old_bg, rng)
+                c_bg = _pick_other(bg_pool, sample_bg, rng)
             elif not hard and slot == target_idx and rng.random() < shortcut_strength:
                 c_bg = sample_bg
             else:
-                c_bg = _confounder_for_concept(item_cid, bg_pool, shortcut_strength, swap=hard, rng=rng)
+                c_bg = (
+                    _pick_other(bg_pool, sample_bg, rng)
+                    if with_trap
+                    else _confounder_for_concept(item_cid, bg_pool, shortcut_strength, swap=hard, rng=rng)
+                )
 
             sc = compose_object_scene(
                 library,
@@ -817,6 +848,7 @@ def _build_relational_list(
                 task_name=task_name,
                 tier=tier,
                 is_novel=is_novel,
+                sample_confounder=sample_bg,
                 choice_concepts=(order[0], order[1], order[2]),
                 choice_confounders=(confs[0], confs[1], confs[2]),
                 transfer_tag=transfer_tag,
