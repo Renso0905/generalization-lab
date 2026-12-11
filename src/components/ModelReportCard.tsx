@@ -63,7 +63,7 @@ export function ModelReportCard({ model }: ModelReportCardProps) {
           <dd>{model.inference_ms_per_sample.toFixed(2)} ms / img</dd>
         </div>
         <div className="spec-item">
-          <dt>Tier 1 Generalization</dt>
+          <dt>Generalization Drop</dt>
           <dd>{formatGeneralizationShift(model.generalization_gap)}</dd>
         </div>
         <div className="spec-item">
@@ -83,8 +83,8 @@ export function ModelReportCard({ model }: ModelReportCardProps) {
             <tr>
               <th>Task</th>
               <th className="num">Baseline (Clean)</th>
+              <th className="num">Generalization Drop</th>
               <th className="num">Tier 1 (Anti-Cheat)</th>
-              <th className="num">Tier 1 Generalization</th>
               <th className="num">Tier 2 (&ldquo;I Don&rsquo;t Know&rdquo;)</th>
               <th className="num">Focus Score</th>
             </tr>
@@ -94,12 +94,12 @@ export function ModelReportCard({ model }: ModelReportCardProps) {
               <tr key={r.taskId}>
                 <td>{r.taskLabel}</td>
                 <td className="num">{formatPercent(r.clean)}</td>
-                <td className="num">{formatPercent(r.tier1)}</td>
                 <td className="num">
                   <span className={`gap-badge ${dropBadgeClass(r.drop)}`}>
                     {formatGeneralizationShift(r.drop)}
                   </span>
                 </td>
+                <td className="num">{formatPercent(r.tier1)}</td>
                 <td className="num">{formatPercent(r.tier2)}</td>
                 <td className="num">{r.focus !== null ? formatPercent(r.focus) : '—'}</td>
               </tr>
@@ -109,12 +109,12 @@ export function ModelReportCard({ model }: ModelReportCardProps) {
             <tr className="summary-row">
               <td>Overall Average</td>
               <td className="num">{formatPercent(model.clean_macro)}</td>
-              <td className="num">{formatPercent(model.tier1_macro)}</td>
               <td className="num">
                 <span className={`gap-badge ${dropBadgeClass(model.generalization_gap)}`}>
                   {formatGeneralizationShift(model.generalization_gap)}
                 </span>
               </td>
+              <td className="num">{formatPercent(model.tier1_macro)}</td>
               <td className="num">{formatPercent(model.tier2_abstention_acc)}</td>
               <td className="num">{formatPercent(model.mean_focus_score)}</td>
             </tr>

@@ -53,7 +53,7 @@ export function ScoreboardView({ run, selectedK, onSelectK }: ScoreboardViewProp
       <h2 className="section-heading">All Models at k={selectedK} — Click Any Model to Inspect</h2>
       <p className="section-note">
         <strong>Baseline (Clean)</strong> = same backgrounds/doors as training.{' '}
-        <strong>Tier 1 Generalization</strong> = change from Baseline to swapped-background Tier 1 (closer to 0% = less cheating).{' '}
+        <strong>Generalization Drop</strong> = change from Baseline to swapped-background Tier 1 (closer to 0% = less cheating).{' '}
         <strong>Generalization Probe</strong> = % of trap-distractor 3-choice probes the model passed.
       </p>
 
@@ -63,8 +63,8 @@ export function ScoreboardView({ run, selectedK, onSelectK }: ScoreboardViewProp
             <tr>
               <th>Model &amp; Method</th>
               <th className="num">Baseline</th>
+              <th className="num">Gen. Drop</th>
               <th className="num">Tier 1</th>
-              <th className="num">Tier 1 Gen.</th>
               <th className="num">Gen. Probe</th>
               <th className="num">Tier 2</th>
               <th className="num">Tier 3</th>
@@ -91,12 +91,12 @@ export function ScoreboardView({ run, selectedK, onSelectK }: ScoreboardViewProp
                     </button>
                   </td>
                   <td className="num">{formatPercent(row.clean_macro)}</td>
-                  <td className="num">{formatPercent(row.tier1_macro)}</td>
                   <td className="num">
                     <span className={`gap-badge ${gapClass(row.generalization_gap)}`}>
                       {formatGeneralizationShift(row.generalization_gap)}
                     </span>
                   </td>
+                  <td className="num">{formatPercent(row.tier1_macro)}</td>
                   <td className="num">{formatPercent(generalizationProbeRate(row))}</td>
                   <td className="num">{formatPercent(row.tier2_abstention_acc)}</td>
                   <td className="num">{formatPercent(row.tier3_macro)}</td>
