@@ -276,6 +276,28 @@ export function formatGateMargin(gate: BracketGateResult): string {
   return gate.margin >= 0 ? `+${pct}%` : `${pct}%`;
 }
 
+/**
+ * Generalization Probe success rate: percentage of Tier 1 shortcut-trap array probes
+ * (Listener + Matching, where a distractor wears the target's old training background)
+ * that the model answered correctly. Falls back to (1 - trap_capture_rate) if task
+ * breakdowns are absent.
+ */
+export function generalizationProbeRate(row: ContenderReport): number {
+  const listener = row.tier1_by_task?.listener;
+  const matching = row.tier1_by_task?.matching;
+  if (typeof listener === 'number' && typeof matching === 'number') {
+    return Number(((listener + matching) / 2).toFixed(4));
+  }
+  return Number((1 - row.trap_capture_rate).toFixed(4));
+}
+
+export function formatGeneralizationShift(gap: number): string {
+  const pct = (Math.abs(gap) * 100).toFixed(1);
+  if (gap > 0.0005) return `-${pct}%`;
+  if (gap < -0.0005) return `+${pct}%`;
+  return '0.0%';
+}
+
 export interface TaskPhaseRow {
   taskId: string;
   taskLabel: string;

@@ -9,7 +9,9 @@ import {
   evaluateContenderInBracket,
   extractHeatmaps,
   formatGateMargin,
+  formatGeneralizationShift,
   formatPercent,
+  generalizationProbeRate,
   getBracketStandings,
   minShotsToPass,
 } from './analytics';
@@ -110,5 +112,7 @@ describe('Generalization Lab analytics', () => {
     expect(matrix[2].taskId).toBe('mand');
     expect(matrix[2].focus).toBe(k10Row.mand_lock_focus_score);
     expect(matrix[0].drop).toBeCloseTo(matrix[0].clean - matrix[0].tier1, 4);
+    expect(generalizationProbeRate(k10Row)).toBeCloseTo(0.89, 4);
+    expect(formatGeneralizationShift(k10Row.generalization_gap)).toBe('-6.0%');
   });
 });

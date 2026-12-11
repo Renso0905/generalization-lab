@@ -3,7 +3,9 @@ import { useState } from 'react';
 import {
   contendersAtKShot,
   formatContenderLabel,
+  formatGeneralizationShift,
   formatPercent,
+  generalizationProbeRate,
 } from '../lib/analytics';
 import type { ContenderReport, RunSummary } from '../lib/types';
 import { ModelReportCard } from './ModelReportCard';
@@ -51,9 +53,8 @@ export function ScoreboardView({ run, selectedK, onSelectK }: ScoreboardViewProp
       <h2 className="section-heading">All Models at k={selectedK} — Click Any Model to Inspect</h2>
       <p className="section-note">
         <strong>Baseline (Clean)</strong> = same backgrounds/doors as training.{' '}
-        <strong>Tier 1</strong> = swapped backgrounds/doors + traps.{' '}
-        <strong>Cheating Drop</strong> = how much accuracy fell from Baseline to Tier 1.{' '}
-        <strong>Fooled by Trap</strong> = % of 3-choice mistakes that picked the background trap.
+        <strong>Tier 1 Generalization</strong> = change from Baseline to swapped-background Tier 1 (closer to 0% = less cheating).{' '}
+        <strong>Generalization Probe</strong> = % of trap-distractor 3-choice probes the model passed.
       </p>
 
       <div className="table-wrap">
@@ -63,8 +64,8 @@ export function ScoreboardView({ run, selectedK, onSelectK }: ScoreboardViewProp
               <th>Model &amp; Method</th>
               <th className="num">Baseline</th>
               <th className="num">Tier 1</th>
-              <th className="num">Cheating Drop</th>
-              <th className="num">Fooled by Trap</th>
+              <th className="num">Tier 1 Gen.</th>
+              <th className="num">Gen. Probe</th>
               <th className="num">Tier 2</th>
               <th className="num">Tier 3</th>
               <th className="num">Focus</th>
@@ -93,10 +94,10 @@ export function ScoreboardView({ run, selectedK, onSelectK }: ScoreboardViewProp
                   <td className="num">{formatPercent(row.tier1_macro)}</td>
                   <td className="num">
                     <span className={`gap-badge ${gapClass(row.generalization_gap)}`}>
-                      -{formatPercent(row.generalization_gap)}
+                      {formatGeneralizationShift(row.generalization_gap)}
                     </span>
                   </td>
-                  <td className="num">{formatPercent(row.trap_capture_rate)}</td>
+                  <td className="num">{formatPercent(generalizationProbeRate(row))}</td>
                   <td className="num">{formatPercent(row.tier2_abstention_acc)}</td>
                   <td className="num">{formatPercent(row.tier3_macro)}</td>
                   <td className="num">{formatPercent(row.mean_focus_score)}</td>

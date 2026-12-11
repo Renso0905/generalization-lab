@@ -1,7 +1,9 @@
 import {
   buildModelTaskMatrix,
   formatContenderLabel,
+  formatGeneralizationShift,
   formatPercent,
+  generalizationProbeRate,
   TRANSFER_LABELS,
 } from '../lib/analytics';
 import type { ContenderReport } from '../lib/types';
@@ -16,13 +18,6 @@ function dropBadgeClass(drop: number): string {
   return 'clean';
 }
 
-function formatSignedDrop(drop: number): string {
-  const pct = (Math.abs(drop) * 100).toFixed(1);
-  if (drop > 0.0005) return `-${pct}%`;
-  if (drop < -0.0005) return `+${pct}%`;
-  return '0.0%';
-}
-
 function barTone(value: number): string {
   if (value >= 0.65) return '';
   if (value >= 0.4) return 'warn';
@@ -32,6 +27,7 @@ function barTone(value: number): string {
 export function ModelReportCard({ model }: ModelReportCardProps) {
   const rows = buildModelTaskMatrix(model);
   const transferEntries = Object.entries(model.tier3_by_transfer);
+  const probeRate = generalizationProbeRate(model);
 
   return (
     <section className="report-card" aria-label="Selected Model Report Card">
@@ -67,8 +63,12 @@ export function ModelReportCard({ model }: ModelReportCardProps) {
           <dd>{model.inference_ms_per_sample.toFixed(2)} ms / img</dd>
         </div>
         <div className="spec-item">
-          <dt>Fooled by Trap</dt>
-          <dd>{formatPercent(model.trap_capture_rate)}</dd>
+          <dt>Tier 1 Generalization</dt>
+          <dd>{formatGeneralizationShift(model.generalization_gap)}</dd>
+        </div>
+        <div className="spec-item">
+          <dt>Generalization Probe</dt>
+          <dd>{formatPercent(probeRate)}</dd>
         </div>
         <div className="spec-item">
           <dt>Tier 2 OOD AUROC</dt>
@@ -84,7 +84,7 @@ export function ModelReportCard({ model }: ModelReportCardProps) {
               <th>Task</th>
               <th className="num">Baseline (Clean)</th>
               <th className="num">Tier 1 (Anti-Cheat)</th>
-              <th className="num">Cheating Drop</th>
+              <th className="num">Tier 1 Generalization</th>
               <th className="num">Tier 2 (&ldquo;I Don&rsquo;t Know&rdquo;)</th>
               <th className="num">Focus Score</th>
             </tr>
@@ -97,7 +97,7 @@ export function ModelReportCard({ model }: ModelReportCardProps) {
                 <td className="num">{formatPercent(r.tier1)}</td>
                 <td className="num">
                   <span className={`gap-badge ${dropBadgeClass(r.drop)}`}>
-                    {formatSignedDrop(r.drop)}
+                    {formatGeneralizationShift(r.drop)}
                   </span>
                 </td>
                 <td className="num">{formatPercent(r.tier2)}</td>
@@ -112,7 +112,7 @@ export function ModelReportCard({ model }: ModelReportCardProps) {
               <td className="num">{formatPercent(model.tier1_macro)}</td>
               <td className="num">
                 <span className={`gap-badge ${dropBadgeClass(model.generalization_gap)}`}>
-                  {formatSignedDrop(model.generalization_gap)}
+                  {formatGeneralizationShift(model.generalization_gap)}
                 </span>
               </td>
               <td className="num">{formatPercent(model.tier2_abstention_acc)}</td>
