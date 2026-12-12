@@ -215,12 +215,22 @@ def recompose_mask_free(
     allow_hflip: bool = False,
     max_shift: int = 8,
     fg_color_jitter_prob: float = 0.0,
+    font_aug_prob: float = 0.0,
+    fact_prob: float = 0.0,
+    randconv_prob: float = 0.0,
+    cutout_prob: float = 0.0,
+    max_rot_rad: float = 0.14,
+    scale_jitter: float = 0.08,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Augment raw training images using ONLY self-discovered foreground maps and background bank.
 
-    When fg_color_jitter_prob > 0 (used on shape-defined tasks ONLY, never Mand or color_head),
-    applies random foreground channel permutation or luminance grayscale BEFORE background blending
-    so the Ventral encoder learns 2D stroke/object shape instead of taking hue shortcuts.
+    Supports:
+      - FACT (Fourier Amplitude Mixing, Xu et al. CVPR 2021): mixes 2D FFT amplitude across batch
+        while keeping 100% of 2D phase (shape/contours) intact to bridge clipart <-> 3D <-> photos.
+      - Pro-RandConv (Xu et al. ICLR 2021): blends a random 3x3 texture-perturbing convolution
+        on foreground objects to suppress rendering-style overfitting.
+      - Morphological stroke-width + affine shear augmentation for unseen glyph fonts.
+      - Procedural multi-scale wave/mosaic backgrounds + sharp halo-free alpha compositing.
 
     Returns aligned (aug_images, aug_p_fg, aug_has_fg).
     """
@@ -229,6 +239,48 @@ def recompose_mask_free(
     out = images.clone()
     out_fg = p_fg.clone()
     out_valid = has_fg.clone()
+
+    # Optional differentiable morphological stroke-width jitter on foreground glyphs (thin vs bold fonts)
+    if font_aug_prob > 0.0:
+        do_stroke = torch.rand((b,), device=device) < font_aug_prob
+        if bool(do_stroke.any()):
+            do_thin = (torch.rand((b,), device=device) < 0.50) & do_stroke
+            do_bold = do_stroke & (~do_thin)
+            if bool(do_thin.any()):
+                dil = F.max_pool2d(out, kernel_size=3, stride=1, padding=1)
+                blended_thin = 0.65 * out + 0.35 * dil
+                out = torch.where(do_thin.view(b, 1, 1, 1), blended_thin, out)
+            if bool(do_bold.any()):
+                ero = -F.max_pool2d(-out, kernel_size=3, stride=1, padding=1)
+                blended_bold = 0.65 * out + 0.35 * ero
+                out = torch.where(do_bold.view(b, 1, 1, 1), blended_bold, out)
+
+    # Optional FACT (Fourier Amplitude Mixing) on natural objects BEFORE background compositing
+    if fact_prob > 0.0 and b >= 2:
+        do_fact = torch.rand((b,), device=device) < fact_prob
+        if bool(do_fact.any()):
+            fft = torch.fft.rfft2(out.float(), dim=(-2, -1))
+            amp = fft.abs()
+            phase = torch.angle(fft)
+            perm = torch.randperm(b, device=device)
+            lam = torch.empty((b, 1, 1, 1), device=device).uniform_(0.50, 0.92)
+            amp_mix = lam * amp + (1.0 - lam) * amp[perm]
+            fact_img = torch.fft.irfft2(torch.polar(amp_mix, phase), s=(h, w), dim=(-2, -1)).clamp(0.0, 1.0)
+            out = torch.where(do_fact.view(b, 1, 1, 1), fact_img.to(out.dtype), out)
+
+    # Optional Pro-RandConv (shape-preserving texture randomization) BEFORE background compositing
+    if randconv_prob > 0.0:
+        do_rc = torch.rand((b,), device=device) < randconv_prob
+        if bool(do_rc.any()):
+            kernel = torch.randn((3, 3, 3, 3), device=device, dtype=out.dtype) * (1.0 / 3.0)
+            rc = F.conv2d(out, kernel, padding=1)
+            rc_mean = rc.mean(dim=(2, 3), keepdim=True)
+            rc_std = rc.std(dim=(2, 3), keepdim=True).clamp(min=1e-4)
+            in_mean = out.mean(dim=(2, 3), keepdim=True)
+            in_std = out.std(dim=(2, 3), keepdim=True).clamp(min=0.05)
+            rc_norm = ((rc - rc_mean) / rc_std * in_std + in_mean).clamp(0.0, 1.0)
+            rc_blend = (0.60 * out + 0.40 * rc_norm).clamp(0.0, 1.0)
+            out = torch.where(do_rc.view(b, 1, 1, 1), rc_blend, out)
 
     # Optional selective foreground hue/grayscale jitter (forces shape-over-color invariance!)
     if fg_color_jitter_prob > 0.0:
@@ -253,19 +305,30 @@ def recompose_mask_free(
     if swap_prob > 0.0 and bool(out_valid.any()):
         do_swap = (torch.rand((b,), device=device) < swap_prob) & out_valid
         if bool(do_swap.any()):
-            use_real_bg = (torch.rand((b,), device=device) < 0.80) & (bg_bank.size(0) > 0)
+            use_real_bg = (torch.rand((b,), device=device) < 0.75) & (bg_bank.size(0) > 0)
             synth_color = torch.rand((b, 3, 1, 1), device=device)
-            # Smooth synthetic gradient + mild texture for non-real swaps
+            # Rich procedural multi-frequency texture (forces Dorsal true figure-ground, not bg memorization!)
             yy = torch.linspace(-1.0, 1.0, h, device=device).view(1, 1, h, 1)
             xx = torch.linspace(-1.0, 1.0, w, device=device).view(1, 1, 1, w)
-            gx = torch.empty((b, 3, 1, 1), device=device).uniform_(-0.22, 0.22)
-            gy = torch.empty((b, 3, 1, 1), device=device).uniform_(-0.22, 0.22)
-            noise = torch.randn((b, 3, h, w), device=device) * 0.06
-            canvas = (synth_color + gx * xx + gy * yy + noise).clamp(0.0, 1.0)
+            gx = torch.empty((b, 3, 1, 1), device=device).uniform_(-0.24, 0.24)
+            gy = torch.empty((b, 3, 1, 1), device=device).uniform_(-0.24, 0.24)
+            fx = torch.empty((b, 1, 1, 1), device=device).uniform_(2.0, 14.0)
+            fy = torch.empty((b, 1, 1, 1), device=device).uniform_(2.0, 14.0)
+            ph = torch.empty((b, 1, 1, 1), device=device).uniform_(0.0, 6.28)
+            wave_amp = torch.empty((b, 3, 1, 1), device=device).uniform_(-0.18, 0.18)
+            wave = torch.sin(fx * xx + fy * yy + ph) * torch.cos(0.5 * fy * xx - 0.5 * fx * yy)
+            noise = torch.randn((b, 3, h, w), device=device) * 0.07
+            canvas = (synth_color + gx * xx + gy * yy + wave_amp * wave + noise).clamp(0.0, 1.0)
 
             if bg_bank.size(0) > 0 and bool(use_real_bg.any()):
                 bg_idx = torch.randint(0, bg_bank.size(0), (b,), device=device)
                 real_bg = bg_bank[bg_idx].clone()
+                # 35% of real swaps mix a second random bg tile as a spatial half/quarter mosaic
+                if bg_bank.size(0) >= 2 and bool(torch.rand(1).item() < 0.35):
+                    bg_idx2 = torch.randint(0, bg_bank.size(0), (b,), device=device)
+                    real_bg2 = bg_bank[bg_idx2]
+                    split_y = h // 2
+                    real_bg[:, :, split_y:, :] = real_bg2[:, :, split_y:, :]
                 # Rich geometric + chromatic jitter turns self-discovered canvases into diverse unseen textures
                 if bool(torch.rand(1).item() < 0.5):
                     real_bg = torch.flip(real_bg, dims=[3])
@@ -279,8 +342,8 @@ def recompose_mask_free(
                 real_bg = (real_bg * bg_scale + bg_shift).clamp(0.0, 1.0)
                 canvas = torch.where(use_real_bg.view(b, 1, 1, 1), real_bg, canvas)
 
-            # Sharpen alpha slightly (pow 1.25) so faint halo pixels don't carry training-bg cues
-            alpha = out_fg.unsqueeze(1).clamp(0.0, 1.0).pow(1.25)
+            # Clean halo-free alpha strips background fringes without eroding thin strokes/tines
+            alpha = ((out_fg.unsqueeze(1) - 0.08) / 0.92).clamp(0.0, 1.0).pow(1.25)
             blended = out * alpha + canvas * (1.0 - alpha)
             out = torch.where(do_swap.view(b, 1, 1, 1), blended, out)
 
@@ -290,20 +353,26 @@ def recompose_mask_free(
     mean = out.mean(dim=(2, 3), keepdim=True)
     out = ((out - mean) * contrast + mean * bright).clamp(0.0, 1.0)
 
-    # Mild translation + gentle rotation (only when requested, keeps digits/locks crisp)
-    if max_shift > 0:
-        angle = torch.empty((b,), device=device).uniform_(-0.14, 0.14)  # +/- ~8 deg
-        scale = torch.empty((b,), device=device).uniform_(0.92, 1.08)
+    # Geometric jitter: rotation, scale, translation, plus optional shear/aspect for font/shape generalization
+    if max_shift > 0 or font_aug_prob > 0.0:
+        angle = torch.empty((b,), device=device).uniform_(-max_rot_rad, max_rot_rad)
+        scale_x = torch.empty((b,), device=device).uniform_(1.0 - scale_jitter, 1.0 + scale_jitter)
+        if font_aug_prob > 0.0 or fact_prob > 0.0:
+            scale_y = torch.empty((b,), device=device).uniform_(1.0 - scale_jitter, 1.0 + scale_jitter)
+            shear = torch.empty((b,), device=device).uniform_(-0.14, 0.14)
+        else:
+            scale_y = scale_x
+            shear = torch.zeros((b,), device=device)
         tx = torch.empty((b,), device=device).uniform_(-1.4 * max_shift / w, 1.4 * max_shift / w)
         ty = torch.empty((b,), device=device).uniform_(-1.4 * max_shift / h, 1.4 * max_shift / h)
-        cos_a = torch.cos(angle) / scale
-        sin_a = torch.sin(angle) / scale
+        cos_a = torch.cos(angle)
+        sin_a = torch.sin(angle)
         theta = torch.zeros((b, 2, 3), device=device, dtype=out.dtype)
-        theta[:, 0, 0] = cos_a
-        theta[:, 0, 1] = -sin_a
+        theta[:, 0, 0] = cos_a / scale_x
+        theta[:, 0, 1] = (-sin_a + shear * cos_a) / scale_x
         theta[:, 0, 2] = tx
-        theta[:, 1, 0] = sin_a
-        theta[:, 1, 1] = cos_a
+        theta[:, 1, 0] = sin_a / scale_y
+        theta[:, 1, 1] = (cos_a + shear * sin_a) / scale_y
         theta[:, 1, 2] = ty
         grid = F.affine_grid(theta, out.size(), align_corners=False)
         out = F.grid_sample(out, grid, mode="bilinear", padding_mode="border", align_corners=False)
@@ -311,9 +380,30 @@ def recompose_mask_free(
             out_fg.unsqueeze(1), grid, mode="bilinear", padding_mode="zeros", align_corners=False
         ).squeeze(1)
 
-    if allow_hflip and bool(torch.rand(1).item() < 0.5):
-        out = torch.flip(out, dims=[3])
-        out_fg = torch.flip(out_fg, dims=[2])
+    if allow_hflip:
+        do_flip = torch.rand((b,), device=device) < 0.5
+        if bool(do_flip.any()):
+            out = torch.where(do_flip.view(b, 1, 1, 1), torch.flip(out, dims=[3]), out)
+            out_fg = torch.where(do_flip.view(b, 1, 1), torch.flip(out_fg, dims=[2]), out_fg)
+
+    # Optional small local cutout/occlusion (encourages multi-part reliance on natural objects)
+    if cutout_prob > 0.0:
+        do_cut = torch.rand((b,), device=device) < cutout_prob
+        if bool(do_cut.any()):
+            patch = max(8, h // 7)
+            cy_c = torch.randint(patch, h - patch, (b,), device=device)
+            cx_c = torch.randint(patch, w - patch, (b,), device=device)
+            yy_g = torch.arange(h, device=device).view(1, h, 1)
+            xx_g = torch.arange(w, device=device).view(1, 1, w)
+            box = (
+                (yy_g >= (cy_c.view(b, 1, 1) - patch // 2))
+                & (yy_g < (cy_c.view(b, 1, 1) + patch // 2))
+                & (xx_g >= (cx_c.view(b, 1, 1) - patch // 2))
+                & (xx_g < (cx_c.view(b, 1, 1) + patch // 2))
+            )
+            box = box & do_cut.view(b, 1, 1)
+            fill = torch.rand((b, 3, 1, 1), device=device)
+            out = torch.where(box.unsqueeze(1), fill, out)
 
     return out, out_fg, out_valid
 
@@ -327,6 +417,12 @@ def recompose_choices_mask_free(
     allow_hflip: bool = False,
     max_shift: int = 4,
     fg_color_jitter_prob: float = 0.0,
+    font_aug_prob: float = 0.0,
+    fact_prob: float = 0.0,
+    randconv_prob: float = 0.0,
+    cutout_prob: float = 0.0,
+    max_rot_rad: float = 0.14,
+    scale_jitter: float = 0.08,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     b, n, c, h, w = choices.shape
     aug_c, aug_fg, aug_v = recompose_mask_free(
@@ -338,5 +434,11 @@ def recompose_choices_mask_free(
         allow_hflip=allow_hflip,
         max_shift=max_shift,
         fg_color_jitter_prob=fg_color_jitter_prob,
+        font_aug_prob=font_aug_prob,
+        fact_prob=fact_prob,
+        randconv_prob=randconv_prob,
+        cutout_prob=cutout_prob,
+        max_rot_rad=max_rot_rad,
+        scale_jitter=scale_jitter,
     )
     return aug_c.reshape(b, n, c, h, w), aug_fg.reshape(b, n, h, w), aug_v.reshape(b, n)

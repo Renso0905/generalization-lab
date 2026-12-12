@@ -672,7 +672,16 @@ def _train_mask_free_episodic(
         progress = min(1.0, step / total_opt_steps)
         return 0.15 + 0.85 * 0.5 * (1.0 + math.cos(math.pi * progress))
 
-    lambdas = [_lr_lambda_main] + [lambda _step: 1.0 for _ in range(n_groups - 1)]
+    def _lr_lambda_routing(step: int) -> float:
+        import math
+
+        warmup_steps = int(total_opt_steps * 0.45)
+        if step <= warmup_steps:
+            return 1.0
+        post_prog = min(1.0, (step - warmup_steps) / max(total_opt_steps - warmup_steps, 1))
+        return 0.20 + 0.80 * 0.5 * (1.0 + math.cos(math.pi * post_prog))
+
+    lambdas = [_lr_lambda_main] + [_lr_lambda_routing for _ in range(n_groups - 1)]
     scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda=lambdas)
 
     # Pre-stack full episodic memory source pairs (raw RGB, updated once per epoch via mask-free recomposition)
@@ -696,6 +705,37 @@ def _train_mask_free_episodic(
     total_steps = 0
     last_loss = 0.0
 
+    # Flat-minima EMA weight averaging over perceptual backbone (activates in final 50% so convergence isn't lagged)
+    ema_start_epoch = max(1, int(total_epochs * 0.50))
+    ema_decay = 0.96
+    ema_state: dict[str, torch.Tensor] = {}
+    ema_active = False
+
+    def _update_ema() -> None:
+        nonlocal ema_active
+        with torch.no_grad():
+            for name, p in model.named_parameters():
+                if not p.requires_grad or name.startswith("episodic_head."):
+                    continue
+                if name not in ema_state:
+                    ema_state[name] = p.detach().clone()
+                else:
+                    ema_state[name].mul_(ema_decay).add_(p.detach(), alpha=1.0 - ema_decay)
+            ema_active = True
+
+    def _swap_ema_weights(apply_ema: bool, backup: dict[str, torch.Tensor] | None = None) -> dict[str, torch.Tensor]:
+        saved: dict[str, torch.Tensor] = {}
+        with torch.no_grad():
+            for name, p in model.named_parameters():
+                if name not in ema_state:
+                    continue
+                if apply_ema:
+                    saved[name] = p.detach().clone()
+                    p.copy_(ema_state[name])
+                elif backup is not None and name in backup:
+                    p.copy_(backup[name])
+        return saved
+
     for epoch_idx in range(1, total_epochs + 1):
         model.train()
 
@@ -707,19 +747,19 @@ def _train_mask_free_episodic(
         match_chunks = _split_chunks(match_samples.size(0), n_batches)
         ep_chunks = _split_chunks(ep_all_samples.size(0), n_batches)
 
-        # Build one mask-free recomposed unified memory bank for this epoch (clean RGB, no shift jitter)
+        # Build one strictly background-swapped unified memory bank for this epoch (zero confounder leakage!)
         with torch.no_grad():
             ep_mem_s, _, _ = recompose_mask_free(
-                ep_all_samples, ep_all_sfg, ep_all_sval, scene_bg_bank, swap_prob=0.80, allow_hflip=False, max_shift=0
+                ep_all_samples, ep_all_sfg, ep_all_sval, scene_bg_bank, swap_prob=1.0, allow_hflip=False, max_shift=0
             )
             ep_t_raw = ep_all_choices[torch.arange(ep_all_choices.size(0), device=dev), ep_all_targets]
             ep_t_fg_raw = ep_all_cfg[torch.arange(ep_all_cfg.size(0), device=dev), ep_all_targets]
             ep_t_val_raw = ep_all_cval[torch.arange(ep_all_cval.size(0), device=dev), ep_all_targets]
             ep_mem_t, _, _ = recompose_mask_free(
-                ep_t_raw, ep_t_fg_raw, ep_t_val_raw, scene_bg_bank, swap_prob=0.80, allow_hflip=False, max_shift=0
+                ep_t_raw, ep_t_fg_raw, ep_t_val_raw, scene_bg_bank, swap_prob=1.0, allow_hflip=False, max_shift=0
             )
             mem_tact_imgs, _, _ = recompose_mask_free(
-                tact_imgs, tact_fg, tact_valid, scene_bg_bank, swap_prob=0.80, allow_hflip=False, max_shift=0
+                tact_imgs, tact_fg, tact_valid, scene_bg_bank, swap_prob=1.0, allow_hflip=False, max_shift=0
             )
             list_t_all_raw = list_choices[torch.arange(list_choices.size(0), device=dev), list_target]
             list_t_all_fg = list_cfg[torch.arange(list_cfg.size(0), device=dev), list_target]
@@ -729,12 +769,12 @@ def _train_mask_free_episodic(
                 list_t_all_fg,
                 list_t_all_val,
                 scene_bg_bank,
-                swap_prob=0.80,
+                swap_prob=1.0,
                 allow_hflip=False,
                 max_shift=0,
             )
             mem_mand_imgs, _, _ = recompose_mask_free(
-                mand_imgs, mand_fg, mand_valid, door_bg_bank, swap_prob=0.80, allow_hflip=False, max_shift=0
+                mand_imgs, mand_fg, mand_valid, door_bg_bank, swap_prob=1.0, allow_hflip=False, max_shift=0
             )
 
         for b_idx in range(n_batches):
@@ -747,40 +787,53 @@ def _train_mask_free_episodic(
             mai = match_chunks[b_idx % len(match_chunks)]
             epi = ep_chunks[b_idx % len(ep_chunks)]
 
-            # 1. Tact (natural objects: keep true RGB so fruit/animal/object cues stay intact)
+            # 1. Tact (natural objects: balanced FACT + Pro-RandConv + cutout + Tier-1 geometry)
             t_in, t_fg, t_val = recompose_mask_free(
                 tact_imgs[ti],
                 tact_fg[ti],
                 tact_valid[ti],
                 scene_bg_bank,
-                swap_prob=0.95,
+                swap_prob=1.0,
                 allow_hflip=True,
-                max_shift=4,
+                max_shift=6,
+                fact_prob=0.30,
+                randconv_prob=0.15,
+                cutout_prob=0.12,
+                max_rot_rad=0.32,
+                scale_jitter=0.12,
             )
             tact_out = model.forward_tact(t_in)
             loss_tact = F.cross_entropy(tact_out.global_logits, tact_cidx[ti])
 
-            # 2. Listener (natural objects: keep true RGB)
+            # 2. Listener (natural objects: balanced FACT + Pro-RandConv + cutout + Tier-1 geometry)
             l_in, l_fg, l_val = recompose_choices_mask_free(
                 list_choices[li],
                 list_cfg[li],
                 list_cvalid[li],
                 scene_bg_bank,
-                swap_prob=0.95,
+                swap_prob=1.0,
                 allow_hflip=True,
+                max_shift=6,
+                fact_prob=0.30,
+                randconv_prob=0.15,
+                cutout_prob=0.12,
+                max_rot_rad=0.32,
+                scale_jitter=0.12,
             )
             list_out = model.forward_listener(l_in, list_qidx[li])
             loss_listener = F.cross_entropy(list_out.choice_logits, list_target[li])
 
-            # 3. Mand (color-defined: NEVER jitter foreground color!)
+            # 3. Mand (color-defined: NEVER jitter foreground color! Flip horizontally so left-side locks are seen!)
             m_in, m_fg, m_val = recompose_mask_free(
                 mand_imgs[mi],
                 mand_fg[mi],
                 mand_valid[mi],
                 door_bg_bank,
-                swap_prob=0.95,
-                allow_hflip=False,
-                max_shift=4,
+                swap_prob=1.0,
+                allow_hflip=True,
+                max_shift=10,
+                max_rot_rad=0.22,
+                scale_jitter=0.14,
             )
             mand_out = model.forward_mand(m_in)
             loss_mand = F.cross_entropy(mand_out.key_logits, mand_kidx[mi])
@@ -789,28 +842,39 @@ def _train_mask_free_episodic(
             track_out = model.forward_tracking(track_frames[tri])
             loss_tracking = F.smooth_l1_loss(track_out.pred_center, track_centers[tri]) * 5.0
 
-            # 5. Matching (keep clean RGB so color_head trains accurately without extra pass)
+            # 5. Matching (vehicles: balanced FACT + Pro-RandConv + cutout + Tier-1 geometry)
             ms_in, ms_fg, ms_val = recompose_mask_free(
                 match_samples[mai],
                 match_sfg[mai],
                 match_svalid[mai],
                 scene_bg_bank,
-                swap_prob=0.95,
+                swap_prob=1.0,
                 allow_hflip=True,
-                max_shift=4,
+                max_shift=6,
+                fact_prob=0.30,
+                randconv_prob=0.15,
+                cutout_prob=0.12,
+                max_rot_rad=0.32,
+                scale_jitter=0.12,
             )
             mc_in, _, _ = recompose_choices_mask_free(
                 match_choices[mai],
                 match_cfg[mai],
                 match_cvalid[mai],
                 scene_bg_bank,
-                swap_prob=0.95,
+                swap_prob=1.0,
                 allow_hflip=True,
+                max_shift=6,
+                fact_prob=0.30,
+                randconv_prob=0.15,
+                cutout_prob=0.12,
+                max_rot_rad=0.32,
+                scale_jitter=0.12,
             )
             match_out = model.forward_matching(ms_in, mc_in)
             loss_matching = F.cross_entropy(match_out.choice_logits, match_target[mai])
 
-            # 6 & 7. Mutual + Combinatorial glyphs (keep true RGB during training for full ETF convergence)
+            # 6 & 7. Mutual + Combinatorial glyphs (font stroke/shear aug for unseen Comic/Times fonts; true RGB!)
             glyph_cj = 0.0
             eps_in, eps_fg, eps_val = recompose_mask_free(
                 ep_all_samples[epi],
@@ -819,8 +883,11 @@ def _train_mask_free_episodic(
                 scene_bg_bank,
                 swap_prob=0.95,
                 allow_hflip=False,
-                max_shift=4,
+                max_shift=6,
                 fg_color_jitter_prob=glyph_cj,
+                font_aug_prob=0.45,
+                max_rot_rad=0.22,
+                scale_jitter=0.12,
             )
             epc_in, epc_fg, epc_val = recompose_choices_mask_free(
                 ep_all_choices[epi],
@@ -829,7 +896,11 @@ def _train_mask_free_episodic(
                 scene_bg_bank,
                 swap_prob=0.95,
                 allow_hflip=False,
+                max_shift=6,
                 fg_color_jitter_prob=glyph_cj,
+                font_aug_prob=0.45,
+                max_rot_rad=0.22,
+                scale_jitter=0.12,
             )
             ep_tb = ep_all_targets[epi]
 
@@ -844,7 +915,7 @@ def _train_mask_free_episodic(
             ep_t_val = epc_val[torch.arange(epc_val.size(0), device=dev), ep_tb]
 
             all_imgs = torch.cat(
-                [t_in, list_t_imgs, m_in, ms_in, track_frames[tri, -1], eps_in, ep_t_imgs],
+                [t_in, list_t_imgs, m_in, ms_in, eps_in, ep_t_imgs],
                 dim=0,
             )
             all_labels = torch.cat(
@@ -853,7 +924,6 @@ def _train_mask_free_episodic(
                     list_qidx[li],
                     mand_cidx[mi],
                     match_cidx[mai],
-                    track_cidx[tri],
                     ep_all_scids[epi],
                     ep_all_tcids[epi],
                 ],
@@ -865,36 +935,43 @@ def _train_mask_free_episodic(
                     list_col[li],
                     mand_col[mi],
                     match_col[mai],
-                    track_col[tri],
                     ep_all_scols[epi],
                     ep_all_tcols[epi],
                 ],
                 dim=0,
             )
             all_self_fg = torch.cat(
-                [t_fg, list_t_fg, m_fg, ms_fg, tr_fg[tri], eps_fg, ep_t_fg],
+                [t_fg, list_t_fg, m_fg, ms_fg, eps_fg, ep_t_fg, tr_fg[tri]],
                 dim=0,
             )
             all_self_valid = torch.cat(
-                [t_val, list_t_val, m_val, ms_val, tr_valid[tri], eps_val, ep_t_val],
+                [t_val, list_t_val, m_val, ms_val, eps_val, ep_t_val, tr_valid[tri]],
                 dim=0,
             )
 
-            # True-RGB rows of all_imgs for color_head (all rows during warmup; excludes color-jittered glyphs after)
-            if glyph_cj > 0.0:
-                n_rgb_rows = (
-                    t_in.size(0) + list_t_imgs.size(0) + m_in.size(0) + ms_in.size(0) + track_frames[tri, -1].size(0)
-                )
-                color_valid_mask = torch.zeros(all_imgs.size(0), device=dev, dtype=torch.bool)
-                color_valid_mask[:n_rgb_rows] = True
-            else:
-                color_valid_mask = torch.ones(all_imgs.size(0), device=dev, dtype=torch.bool)
+            # True-RGB rows for decoupled chromatic head: Mand locks + canonical glyphs (plus Tracking in aux_batch)
+            n_t = t_in.size(0)
+            n_l = list_t_imgs.size(0)
+            n_m = m_in.size(0)
+            n_ma = ms_in.size(0)
+            color_valid_mask = torch.zeros(all_imgs.size(0), device=dev, dtype=torch.bool)
+            color_valid_mask[n_t + n_l : n_t + n_l + n_m] = True
+            color_valid_mask[n_t + n_l + n_m + n_ma :] = True
+
+            # MixStyle mask: enable ONLY on natural objects (Tact/Listener/Matching); NEVER on Mand locks or glyphs!
+            mix_valid_mask = torch.zeros(all_imgs.size(0), device=dev, dtype=torch.bool)
+            mix_valid_mask[: n_t + n_l] = True
+            mix_valid_mask[n_t + n_l + n_m : n_t + n_l + n_m + n_ma] = True
 
             aux_batch: dict[str, torch.Tensor] = {
                 "all_concept_imgs": all_imgs,
                 "all_concept_labels": all_labels,
                 "all_color_labels": all_colors,
                 "color_valid_mask": color_valid_mask,
+                "mix_valid_mask": mix_valid_mask,
+                "track_frames": track_frames[tri],
+                "track_cids": track_cidx[tri],
+                "track_colors": track_col[tri],
                 "self_fg_maps": all_self_fg,
                 "self_fg_valid": all_self_valid,
                 "ep_samples": eps_in,
@@ -913,6 +990,9 @@ def _train_mask_free_episodic(
                 "mem_list_cids": list_qidx,
                 "mem_mand_imgs": mem_mand_imgs,
                 "mem_mand_cids": mand_cidx,
+                "n_tact_batch": torch.tensor(n_t, device=dev),
+                "n_list_batch": torch.tensor(n_l, device=dev),
+                "n_mand_batch": torch.tensor(n_m, device=dev),
                 "epoch_idx": torch.tensor(epoch_idx, device=dev),
                 "total_epochs": torch.tensor(total_epochs, device=dev),
             }
@@ -950,34 +1030,60 @@ def _train_mask_free_episodic(
                 dim=0,
             )
             v1_n, _, _ = recompose_mask_free(
-                sc_rgb_imgs, sc_rgb_fg, sc_rgb_val, scene_bg_bank, swap_prob=0.90, allow_hflip=False
+                sc_rgb_imgs,
+                sc_rgb_fg,
+                sc_rgb_val,
+                scene_bg_bank,
+                swap_prob=1.0,
+                allow_hflip=True,
+                max_shift=6,
+                fact_prob=0.30,
+                randconv_prob=0.15,
+                max_rot_rad=0.30,
+                scale_jitter=0.12,
             )
             v2_n, _, _ = recompose_mask_free(
-                sc_rgb_imgs, sc_rgb_fg, sc_rgb_val, scene_bg_bank, swap_prob=0.90, allow_hflip=False
+                sc_rgb_imgs,
+                sc_rgb_fg,
+                sc_rgb_val,
+                scene_bg_bank,
+                swap_prob=1.0,
+                allow_hflip=True,
+                max_shift=6,
+                fact_prob=0.30,
+                randconv_prob=0.15,
+                max_rot_rad=0.30,
+                scale_jitter=0.12,
             )
             v1_g, _, _ = recompose_mask_free(
                 sc_glyph_imgs,
                 sc_glyph_fg,
                 sc_glyph_val,
                 scene_bg_bank,
-                swap_prob=0.90,
+                swap_prob=1.0,
                 allow_hflip=False,
                 fg_color_jitter_prob=glyph_cj,
+                font_aug_prob=0.45,
+                max_rot_rad=0.20,
+                scale_jitter=0.10,
             )
             v2_g, _, _ = recompose_mask_free(
                 sc_glyph_imgs,
                 sc_glyph_fg,
                 sc_glyph_val,
                 scene_bg_bank,
-                swap_prob=0.90,
+                swap_prob=1.0,
                 allow_hflip=False,
                 fg_color_jitter_prob=glyph_cj,
+                font_aug_prob=0.45,
+                max_rot_rad=0.20,
+                scale_jitter=0.10,
             )
             v1_m, _, _ = recompose_mask_free(
-                mand_imgs[mi], mand_fg[mi], mand_valid[mi], door_bg_bank, swap_prob=0.90, allow_hflip=False
+                mand_imgs[mi], mand_fg[mi], mand_valid[mi], door_bg_bank, swap_prob=1.0, allow_hflip=True, max_shift=10
             )
             v2_m, _, _ = recompose_mask_free(
-                mand_imgs[mi], mand_fg[mi], mand_valid[mi], door_bg_bank, swap_prob=0.90, allow_hflip=False
+                mand_imgs[mi], mand_fg[mi], mand_valid[mi], door_bg_bank, swap_prob=1.0, allow_hflip=True, max_shift=10
             )
             v1 = torch.cat([v1_n, v1_g, v1_m], dim=0)
             v2 = torch.cat([v2_n, v2_g, v2_m], dim=0)
@@ -991,6 +1097,8 @@ def _train_mask_free_episodic(
                 torch.nn.utils.clip_grad_norm_(grp["params"], max_norm=2.0 if grp_idx == 0 else 5.0)
             optimizer.step()
             scheduler.step()
+            if epoch_idx >= ema_start_epoch:
+                _update_ema()
 
             total_steps += 1
             last_loss = float(loss.detach().item())
@@ -998,6 +1106,7 @@ def _train_mask_free_episodic(
         if on_checkpoint is not None and epoch_idx in ckpt_set:
             eval_t0 = time.perf_counter()
             train_elapsed = eval_t0 - t0 - paused_eval_sec
+            backup = _swap_ema_weights(apply_ema=True) if ema_active else None
             model.calibrate_novelty(train_bundle, dev)
             ckpt_stats = TrainStats(
                 method_name="mask_free_episodic",
@@ -1007,9 +1116,13 @@ def _train_mask_free_episodic(
                 final_loss=round(last_loss, 4),
             )
             on_checkpoint(epoch_idx, ckpt_stats)
+            if ema_active and epoch_idx < total_epochs:
+                _swap_ema_weights(apply_ema=False, backup=backup)
             paused_eval_sec += time.perf_counter() - eval_t0
 
     if not ckpt_set or total_epochs not in ckpt_set:
+        if ema_active:
+            _swap_ema_weights(apply_ema=True)
         model.calibrate_novelty(train_bundle, dev)
 
     wall = time.perf_counter() - t0 - paused_eval_sec
