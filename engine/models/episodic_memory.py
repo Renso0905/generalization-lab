@@ -1,15 +1,19 @@
-"""EpisodicMemoryNet: Mask-free perceptual identity + learned multi-hop episodic attention.
+"""EpisodicMemoryNet: Mask-free foveal encoder + Unified Contextual Episodic Memory (C_rel).
 
 Key scientific properties:
-  1. Zero hardcoded symmetry (W + W^T), zero hardcoded transitivity (S^2), and zero
-     forced-symmetric relational dot products.
-  2. EpisodicRelationalHead starts biased FORWARD-ONLY (bias_fwd > bias_rev),
-     1-HOP-ONLY (w_hop2 ~= 0), and ZERO Inhibition-of-Return (revisit_weight = 0.0).
-     Symmetry (Mutual Entailment) and 2-hop chaining (Combinatorial Entailment) must be
-     genuinely learned through gradient descent + Leave-One-Pair-Out (LOPO) holdout masking
-     on the MET exemplars (A<->B, E<->F, 1<->2<->3).
-  3. High-resolution 24x24 residual GroupNorm encoder with learned foreground gating for
-     tiny Mand locks and background-invariant perceptual identity.
+  1. Strictly mask-free (zero target_mask/lock_mask access) and zero external pretrained weights.
+  2. Dorsal ("WHERE") -> Differentiable Foveal Crop-and-Zoom -> Ventral ("WHAT") dual-stream vision
+     with fixed mutually orthogonal ETF prototypes and decoupled true-RGB color head.
+  3. ONE Unified Contextual Episodic Memory storing (left, right, context) triples across ALL tasks:
+       - CTX_NAMING (0): Multi-exemplar Tact (image -> word) & Listener (word -> image) slots
+       - CTX_MAND   (1): Multi-exemplar Mand (lock image -> key) slots
+       - CTX_EQUIV  (2): 16 consolidated directed Mutual & Combinatorial slots (sample -> target)
+  4. Zero hardcoded symmetry (W + W^T), zero hardcoded transitivity (S^2), and zero hardcoded
+     context masks: starts anti-symmetric (+0.5 / -0.5), 1-hop-dominant (90%/10%), zero IOR (0.0),
+     and context-blind (ctx_compat = 0.0). Symmetry, 2-hop chaining, Inhibition of Return, and
+     Contextual Control (C_rel) all emerge through gradient descent.
+  5. Unified multi-exemplar episodic novelty (leave-one-out calibrated nearest-exemplar distance)
+     handles clipart + Wikipedia photo intra-class diversity cleanly on Tier 2.
 """
 
 from __future__ import annotations
@@ -37,6 +41,11 @@ from engine.models.base import (
     TrackingOutput,
 )
 from engine.suites import MAND_KEY_ORDER, TaskTrainBundle
+
+CTX_NAMING = 0
+CTX_MAND = 1
+CTX_EQUIV = 2
+NUM_CONTEXTS = 3
 
 
 class _ResBlock(nn.Module):
@@ -68,7 +77,7 @@ class _ResBlock(nn.Module):
 
 @dataclass(frozen=True)
 class HopTrace:
-    """Inspectable diagnostic trace of learned episodic attention hops."""
+    """Inspectable diagnostic trace of learned unified contextual episodic attention hops."""
 
     hop1_fwd_attn: torch.Tensor  # (B, M)
     hop1_rev_attn: torch.Tensor  # (B, M)
@@ -80,44 +89,55 @@ class HopTrace:
     bias_rev: tuple[float, float]
     revisit_weight: float
     hop_weights: tuple[float, float]
+    ctx_compat_hop1: tuple[tuple[float, ...], ...] = ()
+    ctx_compat_hop2: tuple[tuple[float, ...], ...] = ()
 
 
 class EpisodicRelationalHead(nn.Module):
-    """Weight-tied 2-step recurrent episodic attention over consolidated directed (left, right) memory slots.
+    """Weight-tied 2-step recurrent episodic attention over unified contextual (left, right, ctx) slots.
 
-    Uses ONE shared content-based lookup cell across Step 1 and Step 2 (Universal-Transformer style)
-    with zero concept-specific projection matrices. Initialized forward-only (bias_fwd=+0.5,
-    bias_rev=-0.5), 1-hop-dominant (90%/10%), and zero Inhibition-of-Return (revisit_weight=0.0),
-    so symmetry (Mutual) and 2-hop chaining (Combinatorial) emerge strictly from MET gradients.
+    Initialized forward-only (bias_fwd=+0.5, bias_rev=-0.5), 1-hop-dominant (90%/10%),
+    zero Inhibition-of-Return (revisit_weight=0.0), and context-blind (ctx_compat=0.0).
     """
 
-    def __init__(self, emb_dim: int = 64, max_slots: int = 512) -> None:
+    def __init__(self, emb_dim: int = 64, max_slots: int = 512, ctx_dim: int = 4) -> None:
         super().__init__()
         self.emb_dim = emb_dim
         self.max_slots = max_slots
 
-        # Shared recurrent cell parameters (weight-tied across Step 1 and Step 2!)
-        self.hop_temp = nn.Parameter(torch.tensor(18.0))
-        # Deliberate anti-symmetry initialization: starts biased FORWARD-ONLY (fwd=+0.5, rev=-0.5)
-        self.bias_fwd = nn.Parameter(torch.tensor(0.5))
-        self.bias_rev = nn.Parameter(torch.tensor(-0.5))
-        # Null threshold in cosine units per step (clamped below true matches)
-        self.null_cos = nn.Parameter(torch.tensor([0.25, 0.35]))
-        # Deliberate zero Inhibition-of-Return in cosine units (must learn negative value to stop bounce-back)
-        self.revisit_weight = nn.Parameter(torch.tensor(0.0))
-        # Deliberate 1-hop-dominant mixing ratio: sigmoid(-2.2) = 0.10 => (0.90 Hop1, 0.10 Hop2)
-        self.hop_mix_logit = nn.Parameter(torch.tensor(-2.2))
-        self.choice_scale = nn.Parameter(torch.tensor(12.0))
+        # Shared 2-step recurrent cell parameters per relational context (weight-tied across Step 1 & Step 2!)
+        self.hop_temp = nn.Parameter(torch.full((NUM_CONTEXTS,), 18.0))
+        # Deliberate anti-symmetry initialization for ALL contexts: starts FORWARD-ONLY (fwd=+0.5, rev=-0.5)
+        self.bias_fwd = nn.Parameter(torch.full((NUM_CONTEXTS,), 0.5))
+        self.bias_rev = nn.Parameter(torch.full((NUM_CONTEXTS,), -0.5))
+        # Null threshold in cosine units per step & context (clamped below true Tier 1 matches)
+        self.null_cos = nn.Parameter(torch.tensor([[0.25] * NUM_CONTEXTS, [0.35] * NUM_CONTEXTS]))
+        # Deliberate zero Inhibition-of-Return per context in cosine units (must learn negative value)
+        self.revisit_weight = nn.Parameter(torch.zeros(NUM_CONTEXTS))
+        # Deliberate 1-hop-dominant mixing ratio per context: sigmoid(-2.2) = 0.10 => (0.90 Hop1, 0.10 Hop2)
+        self.hop_mix_logit = nn.Parameter(torch.full((NUM_CONTEXTS,), -2.2))
+        # Single readout scale per context (forces EQUIV to raise hop_w2 cleanly for 2-hop chaining!)
+        self.choice_scale = nn.Parameter(torch.full((NUM_CONTEXTS,), 12.0))
+        # Prefrontal Metric Contextual Control: C_rel(q, m) = -||e_q - e_m||^2 <= 0.
+        # Initialized near 0 (context-blind: |C_rel| < 0.01 everywhere); interfering contexts drift apart
+        # while self-compatibility C_rel(q, q) === 0.0 mathematically prevents cross-context NULL-hiding!
+        self.ctx_embed = nn.Parameter(torch.randn(NUM_CONTEXTS, ctx_dim) * 1e-2)
 
-        # Persistent episodic memory buffers populated strictly from train_bundle during calibration
+        # Persistent unified contextual memory buffers populated strictly from train_bundle
         self.register_buffer("mem_left", torch.zeros(max_slots, emb_dim))
         self.register_buffer("mem_right", torch.zeros(max_slots, emb_dim))
+        self.register_buffer("mem_ctx", torch.zeros(max_slots, dtype=torch.long))
         self.register_buffer("mem_left_cid", torch.full((max_slots,), -1, dtype=torch.long))
         self.register_buffer("mem_right_cid", torch.full((max_slots,), -1, dtype=torch.long))
         self.register_buffer("mem_count", torch.tensor(0, dtype=torch.long))
 
-    def hop_weights(self) -> tuple[torch.Tensor, torch.Tensor]:
-        w2 = torch.sigmoid(self.hop_mix_logit)
+    def effective_ctx_compat(self) -> torch.Tensor:
+        """Compute symmetric metric contextual control matrix C_rel(q, m) = -||e_q - e_m||^2 <= 0."""
+        diff = self.ctx_embed.unsqueeze(1) - self.ctx_embed.unsqueeze(0)
+        return (-diff.pow(2).sum(dim=-1)).clamp(min=-8.0)
+
+    def hop_weights(self, query_ctx: int = CTX_EQUIV) -> tuple[torch.Tensor, torch.Tensor]:
+        w2 = torch.sigmoid(self.hop_mix_logit[query_ctx])
         w1 = 1.0 - w2
         return w1, w2
 
@@ -127,10 +147,12 @@ class EpisodicRelationalHead(nn.Module):
         right_emb: torch.Tensor,
         left_cid: torch.Tensor,
         right_cid: torch.Tensor,
+        ctx: torch.Tensor | None = None,
     ) -> None:
         m = min(left_emb.size(0), self.max_slots)
         self.mem_left.zero_()
         self.mem_right.zero_()
+        self.mem_ctx.zero_()
         self.mem_left_cid.fill_(-1)
         self.mem_right_cid.fill_(-1)
         if m > 0:
@@ -138,25 +160,38 @@ class EpisodicRelationalHead(nn.Module):
             self.mem_right[:m] = F.normalize(right_emb[:m].detach(), dim=-1)
             self.mem_left_cid[:m] = left_cid[:m].detach()
             self.mem_right_cid[:m] = right_cid[:m].detach()
+            if ctx is not None:
+                self.mem_ctx[:m] = ctx[:m].detach()
+            else:
+                self.mem_ctx[:m].fill_(CTX_EQUIV)
         self.mem_count.fill_(m)
 
-    def forward_with_memory(
+    def retrieve_hops(
         self,
         sample_emb: torch.Tensor,
-        choices_emb: torch.Tensor,
         mem_left: torch.Tensor,
         mem_right: torch.Tensor,
+        mem_ctx: torch.Tensor | None = None,
+        query_ctx: int | torch.Tensor = CTX_EQUIV,
         mask_fwd: torch.Tensor | None = None,
         mask_rev: torch.Tensor | None = None,
         return_trace: bool = False,
-    ) -> tuple[torch.Tensor, HopTrace | None]:
-        """Run 2-hop learned asymmetric episodic attention and score choices (B, N, D)."""
+        enable_ctx_compat: bool = True,
+    ) -> tuple[list[torch.Tensor], HopTrace | None]:
+        """Run 2-step weight-tied contextual episodic retrieval and return [hop1_vec, hop2_vec]."""
         b = sample_emb.size(0)
         m = mem_left.size(0)
+        device = sample_emb.device
         if m == 0:
-            scale = self.choice_scale.clamp(2.0, 25.0)
-            logits = torch.einsum("bd,bnd->bn", sample_emb, choices_emb) * scale
-            return logits, None
+            zeros = torch.zeros_like(sample_emb)
+            return [sample_emb, zeros], None
+
+        if mem_ctx is None:
+            mem_ctx = torch.full((m,), CTX_EQUIV, device=device, dtype=torch.long)
+        if isinstance(query_ctx, int):
+            q_ctx_t = torch.full((b,), query_ctx, device=device, dtype=torch.long)
+        else:
+            q_ctx_t = query_ctx.to(device=device, dtype=torch.long)
 
         orig_q = F.normalize(sample_emb, dim=-1)
         q = orig_q
@@ -165,27 +200,45 @@ class EpisodicRelationalHead(nn.Module):
         rev_attns: list[torch.Tensor] = []
         null_attns: list[torch.Tensor] = []
 
-        temp = self.hop_temp.clamp(6.0, 35.0)
+        temp = self.hop_temp[q_ctx_t].clamp(12.0, 35.0).unsqueeze(1)  # (B, 1)
+        bf = self.bias_fwd[q_ctx_t].clamp(-2.0, 2.0).unsqueeze(1)  # (B, 1)
+        br = self.bias_rev[q_ctx_t].clamp(-2.0, 2.0).unsqueeze(1)  # (B, 1)
+        rev_w = self.revisit_weight[q_ctx_t].unsqueeze(1)  # (B, 1)
+
+        # Unsupervised per-context slot-count normalization (-log N_c) so contexts with fewer
+        # slots (16 consolidated EQUIV pairs) have equal prior mass to multi-exemplar contexts (80 NAMING).
+        ctx_counts = torch.bincount(mem_ctx, minlength=NUM_CONTEXTS).float().clamp(min=1.0)
+        mean_cnt = ctx_counts[ctx_counts > 0].mean()
+        slot_prior = -torch.log(ctx_counts / mean_cnt)[mem_ctx].unsqueeze(0)  # (1, M)
+
+        # Prefrontal Metric Contextual Control C_rel(q, m) = -||e_q - e_m||^2 <= 0
+        if enable_ctx_compat:
+            c_rel = self.effective_ctx_compat()
+            ctx_bias = c_rel[q_ctx_t.unsqueeze(1), mem_ctx.unsqueeze(0)] + slot_prior
+        else:
+            c_rel = torch.zeros((NUM_CONTEXTS, NUM_CONTEXTS), device=device, dtype=sample_emb.dtype)
+            ctx_bias = slot_prior.expand(b, m)
+
         for h in range(2):
             sim_fwd = torch.matmul(q, mem_left.T)  # (B, M)
             sim_rev = torch.matmul(q, mem_right.T)  # (B, M)
 
             if h >= 1:
                 # Learned working-memory Inhibition of Return in cosine units (init=0.0, unconstrained sign)
-                sim_fwd = sim_fwd + self.revisit_weight * torch.matmul(orig_q, mem_right.T)
-                sim_rev = sim_rev + self.revisit_weight * torch.matmul(orig_q, mem_left.T)
+                sim_fwd = sim_fwd + rev_w * torch.matmul(orig_q, mem_right.T)
+                sim_rev = sim_rev + rev_w * torch.matmul(orig_q, mem_left.T)
 
-            s_fwd = temp * sim_fwd + self.bias_fwd
-            s_rev = temp * sim_rev + self.bias_rev
+            s_fwd = temp * sim_fwd + bf + ctx_bias
+            s_rev = temp * sim_rev + br + ctx_bias
 
             if mask_fwd is not None:
                 s_fwd = s_fwd.masked_fill(mask_fwd, -1e4)
             if mask_rev is not None:
                 s_rev = s_rev.masked_fill(mask_rev, -1e4)
 
-            # Clamp null threshold well below true matches so NULL can never swallow real retrieval
-            null_c = self.null_cos[h].clamp(0.10, 0.30 if h == 0 else 0.45)
-            null_col = (temp * null_c).expand(b, 1)
+            # Clamp null threshold well below real Tier 1 matches so NULL never swallows unseen exemplars
+            null_c = self.null_cos[h, q_ctx_t].clamp(0.10, 0.30 if h == 0 else 0.45).unsqueeze(1)
+            null_col = temp * null_c
             all_scores = torch.cat([s_fwd, s_rev, null_col], dim=-1)  # (B, 2M + 1)
             attn = F.softmax(all_scores, dim=-1)
 
@@ -199,23 +252,16 @@ class EpisodicRelationalHead(nn.Module):
             rev_attns.append(a_rev)
             null_attns.append(a_null)
 
-            # Next hop query: normalize smoothly while keeping low norm when null wins
             norm = retrieved.norm(dim=-1, keepdim=True)
             q = retrieved / (norm + 0.10)
 
-        w1, w2 = self.hop_weights()
-        scale = self.choice_scale.clamp(2.0, 25.0)
-        # Score each choice against Hop 1 and Hop 2 separately, then combine via soft-OR (logsumexp)
-        # weighted by learned (log w1, log w2) so Hop 1's intermediate vector (e.g. z_5) can NEVER
-        # destructively interfere with Hop 2's derived target (e.g. z_4)!
-        logits_h1 = torch.einsum("bd,bnd->bn", reads[0], choices_emb) * scale + torch.log(w1.clamp(min=1e-4))
-        logits_h2 = torch.einsum("bd,bnd->bn", reads[1], choices_emb) * scale + torch.log(w2.clamp(min=1e-4))
-        choice_logits = torch.logsumexp(torch.stack([logits_h1, logits_h2], dim=0), dim=0)
-
         trace: HopTrace | None = None
         if return_trace:
-            bf = float(self.bias_fwd.item())
-            br = float(self.bias_rev.item())
+            ctx_id = query_ctx if isinstance(query_ctx, int) else int(q_ctx_t[0].item())
+            w1, w2 = self.hop_weights(ctx_id)
+            bf_val = float(self.bias_fwd[ctx_id].item())
+            br_val = float(self.bias_rev[ctx_id].item())
+            c_eff = tuple(tuple(round(float(v), 3) for v in row) for row in c_rel.detach().cpu().tolist())
             trace = HopTrace(
                 hop1_fwd_attn=fwd_attns[0].detach(),
                 hop1_rev_attn=rev_attns[0].detach(),
@@ -223,11 +269,68 @@ class EpisodicRelationalHead(nn.Module):
                 hop2_fwd_attn=fwd_attns[1].detach(),
                 hop2_rev_attn=rev_attns[1].detach(),
                 hop2_null_attn=null_attns[1].detach(),
-                bias_fwd=(bf, bf),
-                bias_rev=(br, br),
-                revisit_weight=float(self.revisit_weight.item()),
+                bias_fwd=(bf_val, bf_val),
+                bias_rev=(br_val, br_val),
+                revisit_weight=float(self.revisit_weight[ctx_id].item()),
                 hop_weights=(float(w1.item()), float(w2.item())),
+                ctx_compat_hop1=c_eff,
+                ctx_compat_hop2=c_eff,
             )
+        return reads, trace
+
+    def score_choices_from_hops(
+        self,
+        reads: list[torch.Tensor],
+        choices_emb: torch.Tensor,
+        query_ctx: int | torch.Tensor = CTX_EQUIV,
+    ) -> torch.Tensor:
+        """Score choices (B, N, D) against Hop 1 and Hop 2 separately via Soft-OR (logsumexp)."""
+        if isinstance(query_ctx, int):
+            w1, w2 = self.hop_weights(query_ctx)
+            log_w1 = torch.log(w1.clamp(min=1e-4))
+            log_w2 = torch.log(w2.clamp(min=1e-4))
+            scale = self.choice_scale[query_ctx].clamp(4.0, 25.0)
+        else:
+            q_idx = query_ctx.to(reads[0].device)
+            w2 = torch.sigmoid(self.hop_mix_logit[q_idx]).unsqueeze(1)
+            w1 = 1.0 - w2
+            log_w1 = torch.log(w1.clamp(min=1e-4))
+            log_w2 = torch.log(w2.clamp(min=1e-4))
+            scale = self.choice_scale[q_idx].clamp(4.0, 25.0).unsqueeze(1)
+        logits_h1 = torch.einsum("bd,bnd->bn", reads[0], choices_emb) * scale + log_w1
+        logits_h2 = torch.einsum("bd,bnd->bn", reads[1], choices_emb) * scale + log_w2
+        return torch.logsumexp(torch.stack([logits_h1, logits_h2], dim=0), dim=0)
+
+    def forward_with_memory(
+        self,
+        sample_emb: torch.Tensor,
+        choices_emb: torch.Tensor,
+        mem_left: torch.Tensor,
+        mem_right: torch.Tensor,
+        mem_ctx: torch.Tensor | None = None,
+        query_ctx: int | torch.Tensor = CTX_EQUIV,
+        mask_fwd: torch.Tensor | None = None,
+        mask_rev: torch.Tensor | None = None,
+        return_trace: bool = False,
+        enable_ctx_compat: bool = True,
+    ) -> tuple[torch.Tensor, HopTrace | None]:
+        """Run 2-step contextual episodic attention and score choices (B, N, D)."""
+        if mem_left.size(0) == 0:
+            ctx_id = query_ctx if isinstance(query_ctx, int) else int(query_ctx[0].item())
+            scale = self.choice_scale[ctx_id].clamp(4.0, 25.0)
+            return torch.einsum("bd,bnd->bn", sample_emb, choices_emb) * scale, None
+        reads, trace = self.retrieve_hops(
+            sample_emb=sample_emb,
+            mem_left=mem_left,
+            mem_right=mem_right,
+            mem_ctx=mem_ctx,
+            query_ctx=query_ctx,
+            mask_fwd=mask_fwd,
+            mask_rev=mask_rev,
+            return_trace=return_trace,
+            enable_ctx_compat=enable_ctx_compat,
+        )
+        choice_logits = self.score_choices_from_hops(reads, choices_emb, query_ctx=query_ctx)
         return choice_logits, trace
 
 
@@ -236,17 +339,13 @@ def build_lopo_memory_masks(
     target_cids: torch.Tensor,
     mem_left_cids: torch.Tensor,
     mem_right_cids: torch.Tensor,
-    drop_same_prob: float = 0.25,
-    drop_both_prob: float = 0.65,
+    mem_ctx: torch.Tensor | None = None,
+    drop_same_prob: float = 0.15,
+    drop_both_prob: float = 0.80,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Build Leave-One-Pair-Out (LOPO) training masks without hardcoding symmetry or transitivity.
+    """Build Leave-One-Pair-Out (LOPO) training masks on CTX_EQUIV slots without hardcoding rules.
 
-    Stochastic balance on MET episodes:
-      - ~10% keep direct pair (trains 1-hop forward alongside one-way pairs).
-      - ~25% drop direct (u, v) when reverse exists (trains 1-hop symmetry).
-      - ~65% on MET triangles (e.g. 1<->2<->3): drop BOTH (u, v) and (v, u) AND randomly thin
-        duplicate reverse bridge edges so the recurrent cell must learn genuine 2-hop chaining
-        and Inhibition of Return!
+    Masks only equivalence slots so naming/mand slots remain untouched for contextual-control learning.
     """
     b = sample_cids.size(0)
     m = mem_left_cids.size(0)
@@ -255,31 +354,41 @@ def build_lopo_memory_masks(
     mask_fwd = torch.zeros((b, m), device=device, dtype=torch.bool)
     mask_rev = torch.zeros((b, m), device=device, dtype=torch.bool)
 
-    same_dir = (sample_cids.unsqueeze(1) == mem_left_cids.unsqueeze(0)) & (
-        target_cids.unsqueeze(1) == mem_right_cids.unsqueeze(0)
+    is_equiv = (
+        (mem_ctx == CTX_EQUIV).unsqueeze(0)
+        if mem_ctx is not None
+        else torch.ones((1, m), device=device, dtype=torch.bool)
     )
-    rev_dir = (sample_cids.unsqueeze(1) == mem_right_cids.unsqueeze(0)) & (
-        target_cids.unsqueeze(1) == mem_left_cids.unsqueeze(0)
+
+    same_dir = (
+        (sample_cids.unsqueeze(1) == mem_left_cids.unsqueeze(0))
+        & (target_cids.unsqueeze(1) == mem_right_cids.unsqueeze(0))
+        & is_equiv
+    )
+    rev_dir = (
+        (sample_cids.unsqueeze(1) == mem_right_cids.unsqueeze(0))
+        & (target_cids.unsqueeze(1) == mem_left_cids.unsqueeze(0))
+        & is_equiv
     )
     either_dir = same_dir | rev_dir
 
-    u_in_slot = (sample_cids.unsqueeze(1) == mem_left_cids.unsqueeze(0)) | (
-        sample_cids.unsqueeze(1) == mem_right_cids.unsqueeze(0)
-    )
-    v_in_slot = (target_cids.unsqueeze(1) == mem_left_cids.unsqueeze(0)) | (
-        target_cids.unsqueeze(1) == mem_right_cids.unsqueeze(0)
-    )
+    u_in_slot = (
+        (sample_cids.unsqueeze(1) == mem_left_cids.unsqueeze(0))
+        | (sample_cids.unsqueeze(1) == mem_right_cids.unsqueeze(0))
+    ) & is_equiv
+    v_in_slot = (
+        (target_cids.unsqueeze(1) == mem_left_cids.unsqueeze(0))
+        | (target_cids.unsqueeze(1) == mem_right_cids.unsqueeze(0))
+    ) & is_equiv
 
-    rem_after_same = ~same_dir
+    rem_after_same = (~same_dir) & is_equiv
     can_drop_same = (u_in_slot & rem_after_same).any(dim=1) & (v_in_slot & rem_after_same).any(dim=1)
 
-    rem_after_both = ~either_dir
+    rem_after_both = (~either_dir) & is_equiv
     can_drop_both = (u_in_slot & rem_after_both).any(dim=1) & (v_in_slot & rem_after_both).any(dim=1)
 
     u_rand = torch.rand((b,), device=device)
     roll_both = (u_rand < drop_both_prob) & can_drop_both
-    # On MET pairs without 2-hop path (A<->B, E<->F), drop direct pair ~90% of the time to balance
-    # against one-way forward pairs (C->D, G->H, 4->5, 5->6, 7->8, 8->9)!
     roll_same = (~roll_both) & can_drop_same & (
         ((~can_drop_both) & (u_rand < 0.90)) | (can_drop_both & (u_rand < (drop_both_prob + drop_same_prob)))
     )
@@ -293,11 +402,11 @@ def build_lopo_memory_masks(
 
 
 class EpisodicMemoryNet(LabModel):
-    """Mask-free residual identity encoder + learned 2-hop episodic relational attention."""
+    """Mask-free foveal dual-stream encoder + Unified Contextual Episodic Memory across all 7 tasks."""
 
     model_name = "episodic_memory"
 
-    def __init__(self, emb_dim: int = 64, max_mem_slots: int = 512) -> None:
+    def __init__(self, emb_dim: int = 64, max_mem_slots: int = 512, max_vis_slots: int = 1024) -> None:
         super().__init__()
         self.emb_dim = emb_dim
         self.num_concepts = len(ALL_CONCEPT_IDS)
@@ -327,8 +436,7 @@ class EpisodicMemoryNet(LabModel):
             nn.Conv2d(32, 1, kernel_size=1),
         )
 
-        # Full-frame shared early feature stem (96 -> 48 -> 24): stays in EXACT 96x96 image coordinates
-        # so HiResCAM (gradcam_target_layer) is 100% spatially aligned with target/lock masks!
+        # Full-frame shared early feature stem (96 -> 48 -> 24): exact 96x96 coords for HiResCAM
         self.full_stem = nn.Sequential(
             nn.Conv2d(3, 24, kernel_size=3, stride=2, padding=1, bias=False),
             nn.GroupNorm(8, 24),
@@ -339,8 +447,7 @@ class EpisodicMemoryNet(LabModel):
         )
         self.full_stem_act = self.full_stem[-1]
 
-        # Ventral ("WHAT") foveal identity backbone on 32x32 centered/zoomed object patch:
-        # Input = [fovea_rgb (3) + fovea_full_feat (32) + fovea_fg (1)] = 36 channels, 32 -> 16 -> 8
+        # Ventral ("WHAT") foveal identity backbone on 32x32 centered/zoomed object patch
         self.ventral_in = nn.Sequential(
             nn.Conv2d(36, 48, kernel_size=3, stride=1, padding=1, bias=False),
             nn.GroupNorm(8, 48),
@@ -348,29 +455,38 @@ class EpisodicMemoryNet(LabModel):
         )
         self.stage1 = _ResBlock(48, 64, stride=2)  # 32 -> 16
         self.stage2 = _ResBlock(64, 96, stride=2)  # 16 -> 8
-        self.stage3 = _ResBlock(96, 128, stride=1)  # 8 -> 8 (full centered object receptive field!)
+        self.stage3 = _ResBlock(96, 128, stride=1)  # 8 -> 8
 
-        # Centered foveal 2x2 spatial grid + global pooling = 5 * 128 = 640 (preserves 6 vs 9 layout cleanly!)
+        # Centered foveal 2x2 spatial grid + global pooling = 5 * 128 = 640
         self.proj = nn.Sequential(
             nn.Linear(128 * 5, 160),
             nn.GELU(),
             nn.Linear(160, emb_dim),
         )
 
-        # Fixed mutually orthogonal concept prototypes (Neural Collapse / Fixed ETF geometry):
-        # Prevents prototypes of same-color concepts (e.g. navy num_6 & letter_a) from drifting together,
-        # forcing the Ventral CNN to learn true shape distinctions!
-        proto_init = torch.empty(self.num_concepts, emb_dim)
-        nn.init.orthogonal_(proto_init)
-        self.register_buffer("concept_prototypes", F.normalize(proto_init, dim=-1))
+        # Fixed mutually orthogonal visual concept ETF + orthogonal symbolic word/key ETF
+        # Separating visual percepts from symbolic words ensures arbitrary cross-modal relations
+        # in CTX_NAMING/CTX_MAND never reward bouncing back to orig_q on Hop 2!
+        if emb_dim >= 2 * self.num_concepts:
+            basis = torch.empty(emb_dim, emb_dim)
+            nn.init.orthogonal_(basis)
+            vis_proto = F.normalize(basis[: self.num_concepts], dim=-1)
+            word_proto = F.normalize(basis[self.num_concepts : 2 * self.num_concepts], dim=-1)
+        else:
+            vis_proto = F.normalize(nn.init.orthogonal_(torch.empty(self.num_concepts, emb_dim)), dim=-1)
+            word_proto = F.normalize(nn.init.orthogonal_(torch.empty(self.num_concepts, emb_dim)), dim=-1)
+        self.register_buffer("concept_prototypes", vis_proto)
+        self.register_buffer("word_prototypes", word_proto)
         self.logit_scale = nn.Parameter(torch.tensor(14.0))
+
+        # Decoupled color head on pre-proj pooled features (sees un-jittered true RGB colors!)
         self.color_head = nn.Sequential(
             nn.Linear(128 * 5, 64),
             nn.SiLU(inplace=False),
             nn.Linear(64, len(COLOR_TO_INDEX)),
         )
 
-        # Tracking motion head at 24x24 full-frame resolution (operates on full_stem features)
+        # Tracking motion head at 24x24 full-frame resolution
         self.motion_head = nn.Sequential(
             nn.Conv2d(64, 32, kernel_size=3, padding=1, bias=False),
             nn.GroupNorm(8, 32),
@@ -378,10 +494,15 @@ class EpisodicMemoryNet(LabModel):
             nn.Conv2d(32, 1, kernel_size=1),
         )
 
-        # Learned 2-hop asymmetric episodic attention head for Mutual & Combinatorial Entailment
+        # ONE Unified Contextual Episodic Memory across Naming, Mand, and Equivalence!
         self.episodic_head = EpisodicRelationalHead(emb_dim=emb_dim, max_slots=max_mem_slots)
 
-        # Calibrated Tier 2 prototype bubbles
+        # Multi-exemplar visual memory bank for Tier 2 novelty (handles clipart + real photo clusters!)
+        self.register_buffer("vis_bank", torch.zeros(max_vis_slots, emb_dim))
+        self.register_buffer("vis_bank_cid", torch.full((max_vis_slots,), -1, dtype=torch.long))
+        self.register_buffer("vis_bank_count", torch.tensor(0, dtype=torch.long))
+
+        # Calibrated per-concept prototype centers & multi-exemplar radii
         self.register_buffer("bubble_centers", torch.zeros(self.num_concepts, emb_dim))
         self.register_buffer("bubble_radii", torch.full((self.num_concepts,), 0.24))
         self.register_buffer("proto_active", torch.zeros(self.num_concepts, dtype=torch.bool))
@@ -392,7 +513,7 @@ class EpisodicMemoryNet(LabModel):
         return self.full_stem_act
 
     def parameter_groups(self, base_lr: float, weight_decay: float) -> list[dict[str, object]]:
-        """Give compact episodic routing scalars a dedicated LR with zero weight decay so they can learn freely."""
+        """Give compact episodic routing + contextual-control scalars a dedicated LR with zero weight decay."""
         routing_params = [
             self.episodic_head.hop_temp,
             self.episodic_head.bias_fwd,
@@ -401,6 +522,7 @@ class EpisodicMemoryNet(LabModel):
             self.episodic_head.revisit_weight,
             self.episodic_head.hop_mix_logit,
             self.episodic_head.choice_scale,
+            self.episodic_head.ctx_embed,
         ]
         routing_ids = {id(p) for p in routing_params}
         main_params = [p for p in self.parameters() if id(p) not in routing_ids]
@@ -410,7 +532,6 @@ class EpisodicMemoryNet(LabModel):
         ]
 
     def _dorsal_fg_logits(self, images: torch.Tensor) -> torch.Tensor:
-        """Dorsal ('WHERE') 24x24 foreground logits decoupled from Ventral identity features."""
         f1 = self.dorsal_1(images)  # 48x48
         f2 = self.dorsal_2(f1)  # 24x24
         f3 = self.dorsal_3(f2)  # 12x12
@@ -418,18 +539,16 @@ class EpisodicMemoryNet(LabModel):
         return self.fg_head(torch.cat([f2, f3_up], dim=1))
 
     def _foveal_box_from_fg(self, fg_prob_24: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Compute centered square foveal crop (cx, cy, half_size) in [-1, 1] coords from 24x24 fg_prob."""
         b, _c, fh, fw = fg_prob_24.shape
         sharp = fg_prob_24.pow(2.0) + 1e-5
         w = sharp / sharp.sum(dim=(2, 3), keepdim=True)
         ys = torch.linspace(-1.0 + 1.0 / fh, 1.0 - 1.0 / fh, fh, device=fg_prob_24.device).view(1, 1, fh, 1)
         xs = torch.linspace(-1.0 + 1.0 / fw, 1.0 - 1.0 / fw, fw, device=fg_prob_24.device).view(1, 1, 1, fw)
-        cx = (w * xs).sum(dim=(2, 3)).squeeze(1)  # (B,) in [-1, 1]
-        cy = (w * ys).sum(dim=(2, 3)).squeeze(1)  # (B,) in [-1, 1]
+        cx = (w * xs).sum(dim=(2, 3)).squeeze(1)
+        cy = (w * ys).sum(dim=(2, 3)).squeeze(1)
         var_x = (w * (xs - cx.view(b, 1, 1, 1)).pow(2)).sum(dim=(2, 3)).squeeze(1)
         var_y = (w * (ys - cy.view(b, 1, 1, 1)).pow(2)).sum(dim=(2, 3)).squeeze(1)
         std = torch.maximum(var_x, var_y).add(1e-4).sqrt()
-        # Uniform box of half-width s has std = s / sqrt(3) => s = sqrt(3)*std; 2.4*std gives tight margin
         half_s = (2.4 * std).clamp(min=0.22, max=0.95)
         return cx, cy, half_s
 
@@ -442,7 +561,6 @@ class EpisodicMemoryNet(LabModel):
         cy: torch.Tensor,
         half_s: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Differentiably crop & zoom into (cx, cy, half_s) -> 32x32 foveal patch -> (pooled, emb)."""
         b = images.size(0)
         theta = torch.zeros((b, 2, 3), device=images.device, dtype=images.dtype)
         theta[:, 0, 0] = half_s
@@ -459,7 +577,6 @@ class EpisodicMemoryNet(LabModel):
         x_vent = torch.cat([fovea_rgb * fg_gate, fovea_feat * fg_gate, fovea_fg], dim=1)
         h = self.stage3(self.stage2(self.stage1(self.ventral_in(x_vent))))  # (B, 128, 8, 8)
 
-        # Centered foveal 2x2 quadrant grid + global average (exact top/bottom & left/right layout!)
         p_global = h.mean(dim=(2, 3))
         p_grid = F.adaptive_avg_pool2d(h, (2, 2)).reshape(b, -1)
         pooled = torch.cat([p_global, p_grid], dim=-1)
@@ -482,18 +599,16 @@ class EpisodicMemoryNet(LabModel):
         return self.full_stem(images)
 
     def foreground_prob_map(self, images: torch.Tensor) -> torch.Tensor:
-        """Per-cell foreground probability in (0, 1), shape (B, 1, 24, 24)."""
         return torch.sigmoid(self._dorsal_fg_logits(images))
 
     def spatial_focus_map(self, images: torch.Tensor) -> torch.Tensor:
-        """Normalized spatial foreground attention map (B, 1, 24, 24) summing to 1."""
         fg = self.foreground_prob_map(images).pow(2.0)
         return fg / (fg.sum(dim=(2, 3), keepdim=True) + 1e-6)
 
     def _encode_dual_full(self, images: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        fg_logits = self._dorsal_fg_logits(images)  # (B, 1, 24, 24)
+        fg_logits = self._dorsal_fg_logits(images)
         fg_prob = torch.sigmoid(fg_logits).detach()
-        full_feat = self.full_stem(images)  # (B, 32, 24, 24)
+        full_feat = self.full_stem(images)
         cx, cy, half_s = self._foveal_box_from_fg(fg_prob)
         pooled, emb = self._foveate_pooled_and_emb(images, full_feat, fg_prob, cx, cy, half_s)
         return pooled, emb, fg_logits
@@ -544,6 +659,7 @@ class EpisodicMemoryNet(LabModel):
         emb: torch.Tensor,
         subset_indices: list[int] | None = None,
     ) -> torch.Tensor:
+        """Hybrid multi-exemplar k-NN + centroid novelty (sharp AUROC + well-calibrated Tier 2 threshold)."""
         protos = self._effective_prototypes()
         if subset_indices is not None:
             idx_t = torch.tensor(subset_indices, device=emb.device, dtype=torch.long)
@@ -555,13 +671,33 @@ class EpisodicMemoryNet(LabModel):
         else:
             active_protos = protos
             active_radii = self.bubble_radii
-        dists = 1.0 - torch.matmul(emb, active_protos.T)
-        min_dist, nearest_idx = dists.min(dim=-1)
-        nearest_radius = active_radii[nearest_idx]
-        return min_dist - nearest_radius + self.global_novelty_threshold
+        c_dists = 1.0 - torch.matmul(emb, active_protos.T)
+        min_c_dist, nearest_c_idx = c_dists.min(dim=-1)
+        nearest_c_radius = active_radii[nearest_c_idx]
+
+        v_cnt = int(self.vis_bank_count.item())
+        if v_cnt > 0:
+            v_embs = self.vis_bank[:v_cnt]
+            v_cids = self.vis_bank_cid[:v_cnt]
+            if subset_indices is not None:
+                sub_t = torch.tensor(subset_indices, device=emb.device, dtype=torch.long)
+                keep = (v_cids.unsqueeze(1) == sub_t.unsqueeze(0)).any(dim=1)
+                if bool(keep.any()):
+                    v_embs = v_embs[keep]
+                    v_cids = v_cids[keep]
+            v_dists = 1.0 - torch.matmul(emb, v_embs.T)
+            k_nn = min(3, v_dists.size(1))
+            top_d, top_i = v_dists.topk(k_nn, dim=-1, largest=False)
+            knn_dist = top_d.mean(dim=-1)
+            nearest_v_radius = self.bubble_radii[v_cids[top_i[:, 0]]]
+            hybrid_dist = 0.5 * knn_dist + 0.5 * min_c_dist
+            hybrid_radius = 0.5 * nearest_v_radius + 0.5 * nearest_c_radius
+            return hybrid_dist - hybrid_radius + self.global_novelty_threshold
+
+        return min_c_dist - nearest_c_radius + self.global_novelty_threshold
 
     def compute_auxiliary_loss(self, batch: dict[str, torch.Tensor]) -> torch.Tensor:
-        """Mask-free structural loss: perceptual identity prototypes + color + self-discovered fg + LOPO episodic."""
+        """Mask-free structural loss: fixed-ETF shape identity + true-RGB color + self-fg + unified memory."""
         all_imgs = batch["all_concept_imgs"]
         all_labels = batch["all_concept_labels"]
         all_colors = batch["all_color_labels"]
@@ -570,7 +706,7 @@ class EpisodicMemoryNet(LabModel):
         protos = F.normalize(self.concept_prototypes, dim=-1)
         scale = self.logit_scale.clamp(2.0, 25.0)
 
-        # Class-balanced CosFace margin loss + direct pull onto orthogonal prototypes (breaks glyph sub-cone!)
+        # Class-balanced CosFace margin loss + direct pull onto fixed orthogonal ETF prototypes
         cos_logits = torch.matmul(embs, protos.T)
         margin_logits = cos_logits.clone()
         row_idx = torch.arange(embs.size(0), device=embs.device)
@@ -582,9 +718,17 @@ class EpisodicMemoryNet(LabModel):
         sample_w = sample_w / sample_w.mean().clamp(min=1e-6)
         loss_proto = (per_sample_ce * sample_w).mean() + 1.5 * ((1.0 - true_cos) * sample_w).mean()
 
-        loss_color = F.cross_entropy(self.color_head(pooled_all), all_colors)
+        # Train decoupled color head ONLY on un-jittered true-RGB rows of pooled_all (zero extra forward pass!)
+        if "color_valid_mask" in batch:
+            c_mask = batch["color_valid_mask"]
+            if bool(c_mask.any()):
+                loss_color = F.cross_entropy(self.color_head(pooled_all[c_mask]), all_colors[c_mask])
+            else:
+                loss_color = embs.sum() * 0.0
+        else:
+            loss_color = F.cross_entropy(self.color_head(pooled_all), all_colors)
 
-        # Wang & Isola exponential hard-pair repulsion (breaks same-color sub-cones; protos are fixed orthogonal)
+        # Wang & Isola exponential hard-pair repulsion (breaks same-color sub-cones!)
         diff_mask = all_labels.unsqueeze(0) != all_labels.unsqueeze(1)
         e_sim = torch.matmul(embs, embs.T)
         if bool(diff_mask.any()):
@@ -593,7 +737,7 @@ class EpisodicMemoryNet(LabModel):
         else:
             loss_unif = embs.sum() * 0.0
 
-        # Crisp BCE + Soft Dice foreground gating ONLY from mask-free self-discovered pseudo-fg (never target_mask!)
+        # Crisp BCE + Soft Dice foreground gating strictly from mask-free self-discovered fg
         loss_fg = embs.sum() * 0.0
         if "self_fg_maps" in batch and "self_fg_valid" in batch:
             valid = batch["self_fg_valid"]
@@ -612,8 +756,8 @@ class EpisodicMemoryNet(LabModel):
                 dice_loss = (1.0 - (2.0 * inter + 1e-4) / denom).mean()
                 loss_fg = bce + dice_loss
 
-        # Episodic multi-hop LOPO relational loss: train in the final third of epochs (after
-        # visual embeddings have crystallized to near-orthogonal geometry) with detached inputs.
+        # Unified Contextual Episodic Memory training (post-warmup, detached perceptual embeddings):
+        # Trains symmetry, 2-hop chaining, IOR, AND Contextual Control (C_rel) across ALL 3 contexts!
         loss_episodic = embs.sum() * 0.0
         ep_warmup_done = True
         if "epoch_idx" in batch and "total_epochs" in batch:
@@ -621,61 +765,167 @@ class EpisodicMemoryNet(LabModel):
             tot_ep = int(batch["total_epochs"].item())
             warmup_ep = int(tot_ep * 0.60) if tot_ep >= 10 else 0
             ep_warmup_done = ep_idx > warmup_ep
+
         if ep_warmup_done and "ep_samples" in batch and "ep_choices" in batch:
-            ep_s = batch["ep_samples"]  # (B_q, 3, H, W)
-            ep_c = batch["ep_choices"]  # (B_q, 3, 3, H, W)
-            ep_t = batch["ep_targets"]  # (B_q,)
-            ep_scid = batch["ep_sample_cids"]  # (B_q,)
-            ep_tcid = batch["ep_target_cids"]  # (B_q,)
+            ep_s = batch["ep_samples"]
+            ep_c = batch["ep_choices"]
+            ep_t = batch["ep_targets"]
+            ep_scid = batch["ep_sample_cids"]
+            ep_tcid = batch["ep_target_cids"]
+            dev = ep_s.device
 
             b_q, n_ch, ch, hh, ww = ep_c.shape
             with torch.no_grad():
-                s_emb = self.encode_embedding(ep_s)  # (B_q, D)
+                s_emb = self.encode_embedding(ep_s)
                 c_emb = self.encode_embedding(ep_c.reshape(b_q * n_ch, ch, hh, ww)).reshape(b_q, n_ch, -1)
 
-                # Consolidate raw observed training pairs (u -> v) into 1 crisp directed memory slot per
-                # unique observed directed pair (eliminates 4x slot-count bias & single-shot noise;
-                # adds ZERO symmetry and ZERO transitivity!).
+                # 1) Consolidated CTX_EQUIV slots
                 if "ep_mem_samples" in batch and "ep_mem_targets" in batch:
                     raw_l = self.encode_embedding(batch["ep_mem_samples"])
                     raw_r = self.encode_embedding(batch["ep_mem_targets"])
                     raw_lcid = batch["ep_mem_left_cids"]
                     raw_rcid = batch["ep_mem_right_cids"]
                 else:
-                    t_emb = c_emb[torch.arange(b_q, device=ep_s.device), ep_t]
+                    t_emb = c_emb[torch.arange(b_q, device=dev), ep_t]
                     raw_l, raw_r = s_emb, t_emb
                     raw_lcid, raw_rcid = ep_scid, ep_tcid
+                eq_l, eq_r, eq_lc, eq_rc = self._consolidate_directed_memory(raw_l, raw_r, raw_lcid, raw_rcid)
+                eq_ctx = torch.full((eq_l.size(0),), CTX_EQUIV, device=dev, dtype=torch.long)
 
-                mem_l, mem_r, mem_lcid, mem_rcid = self._consolidate_directed_memory(
-                    raw_l, raw_r, raw_lcid, raw_rcid
-                )
+                mem_l_parts = [eq_l]
+                mem_r_parts = [eq_r]
+                mem_lc_parts = [eq_lc]
+                mem_rc_parts = [eq_rc]
+                mem_ctx_parts = [eq_ctx]
 
+                # 2) Multi-exemplar CTX_NAMING (Tact + Listener) and CTX_MAND slots in SAME unified memory!
+                word_protos = F.normalize(self.word_prototypes, dim=-1)
+                tact_q_emb: torch.Tensor | None = None
+                list_q_emb: torch.Tensor | None = None
+                mand_q_emb: torch.Tensor | None = None
+                tact_slot_offset = eq_l.size(0)
+                list_slot_offset = tact_slot_offset
+                mand_slot_offset = tact_slot_offset
+
+                if "mem_tact_imgs" in batch and "mem_tact_cids" in batch:
+                    t_e = self.encode_embedding(batch["mem_tact_imgs"])
+                    t_c = batch["mem_tact_cids"]
+                    mem_l_parts.append(t_e)
+                    mem_r_parts.append(word_protos[t_c])
+                    mem_lc_parts.append(t_c)
+                    mem_rc_parts.append(t_c)
+                    mem_ctx_parts.append(torch.full((t_e.size(0),), CTX_NAMING, device=dev, dtype=torch.long))
+                    tact_q_emb = t_e
+                    list_slot_offset = tact_slot_offset + t_e.size(0)
+
+                if "mem_list_imgs" in batch and "mem_list_cids" in batch:
+                    l_e = self.encode_embedding(batch["mem_list_imgs"])
+                    l_c = batch["mem_list_cids"]
+                    # Listener stored (word -> image) so querying with image trains Bidirectional Naming symmetry!
+                    mem_l_parts.append(word_protos[l_c])
+                    mem_r_parts.append(l_e)
+                    mem_lc_parts.append(l_c)
+                    mem_rc_parts.append(l_c)
+                    mem_ctx_parts.append(torch.full((l_e.size(0),), CTX_NAMING, device=dev, dtype=torch.long))
+                    list_q_emb = l_e
+                    mand_slot_offset = list_slot_offset + l_e.size(0)
+
+                if "mem_mand_imgs" in batch and "mem_mand_cids" in batch:
+                    m_e = self.encode_embedding(batch["mem_mand_imgs"])
+                    m_c = batch["mem_mand_cids"]
+                    mem_l_parts.append(m_e)
+                    mem_r_parts.append(word_protos[m_c])
+                    mem_lc_parts.append(m_c)
+                    mem_rc_parts.append(m_c)
+                    mem_ctx_parts.append(torch.full((m_e.size(0),), CTX_MAND, device=dev, dtype=torch.long))
+                    mand_q_emb = m_e
+
+                u_mem_l = torch.cat(mem_l_parts, dim=0)
+                u_mem_r = torch.cat(mem_r_parts, dim=0)
+                u_mem_lc = torch.cat(mem_lc_parts, dim=0)
+                u_mem_rc = torch.cat(mem_rc_parts, dim=0)
+                u_mem_ctx = torch.cat(mem_ctx_parts, dim=0)
+
+            # A) CTX_EQUIV LOPO loss over the FULL unified memory (teaches C_rel[EQUIV], symmetry, IOR, 2-hop)
             mask_fwd, mask_rev = build_lopo_memory_masks(
                 sample_cids=ep_scid,
                 target_cids=ep_tcid,
-                mem_left_cids=mem_lcid,
-                mem_right_cids=mem_rcid,
-                drop_same_prob=0.15,
-                drop_both_prob=0.80,
+                mem_left_cids=u_mem_lc,
+                mem_right_cids=u_mem_rc,
+                mem_ctx=u_mem_ctx,
+                drop_same_prob=0.25,
+                drop_both_prob=0.65,
             )
-
-            logits, _ = self.episodic_head.forward_with_memory(
+            eq_logits, _ = self.episodic_head.forward_with_memory(
                 sample_emb=s_emb,
                 choices_emb=c_emb,
-                mem_left=mem_l,
-                mem_right=mem_r,
+                mem_left=u_mem_l,
+                mem_right=u_mem_r,
+                mem_ctx=u_mem_ctx,
+                query_ctx=CTX_EQUIV,
                 mask_fwd=mask_fwd,
                 mask_rev=mask_rev,
             )
-            loss_episodic = F.cross_entropy(logits, ep_t)
+            loss_ep_eq = F.cross_entropy(eq_logits, ep_t)
 
-        return (
-            2.0 * loss_proto
-            + 0.6 * loss_color
-            + 1.0 * loss_fg
-            + 2.5 * loss_unif
-            + 2.0 * loss_episodic
-        )
+            # B) CTX_NAMING leave-self-out loss over FULL unified memory (teaches C_rel[NAMING] + BiN!)
+            loss_ep_name = embs.sum() * 0.0
+            total_m = u_mem_l.size(0)
+            if tact_q_emb is not None and list_q_emb is not None:
+                n_t, n_l = tact_q_emb.size(0), list_q_emb.size(0)
+                q_name = torch.cat([tact_q_emb, list_q_emb], dim=0)
+                y_name = torch.cat([batch["mem_tact_cids"], batch["mem_list_cids"]], dim=0)
+                # Leave-self-slot-out mask so each shot retrieves its label via OTHER shots of same concept!
+                # Guard for k_shots == 1: only mask a slot if that concept has >= 2 shots in memory.
+                name_counts = torch.bincount(y_name, minlength=self.num_concepts)
+                self_m = torch.zeros((n_t + n_l, total_m), device=dev, dtype=torch.bool)
+                for j in range(n_t):
+                    if int(name_counts[int(y_name[j].item())].item()) > 1:
+                        self_m[j, tact_slot_offset + j] = True
+                for j in range(n_l):
+                    if int(name_counts[int(y_name[n_t + j].item())].item()) > 1:
+                        self_m[n_t + j, list_slot_offset + j] = True
+                word_cands = word_protos.unsqueeze(0).expand(n_t + n_l, -1, -1)
+                name_logits, _ = self.episodic_head.forward_with_memory(
+                    sample_emb=q_name,
+                    choices_emb=word_cands,
+                    mem_left=u_mem_l,
+                    mem_right=u_mem_r,
+                    mem_ctx=u_mem_ctx,
+                    query_ctx=CTX_NAMING,
+                    mask_fwd=self_m,
+                    mask_rev=self_m,
+                )
+                loss_ep_name = F.cross_entropy(name_logits, y_name)
+
+            # C) CTX_MAND leave-self-out loss over FULL unified memory (teaches C_rel[MAND]!)
+            loss_ep_mand = embs.sum() * 0.0
+            if mand_q_emb is not None:
+                n_m = mand_q_emb.size(0)
+                m_cids = batch["mem_mand_cids"]
+                mand_idx = torch.tensor(self.mand_concept_indices, device=dev, dtype=torch.long)
+                mand_targets = (m_cids.unsqueeze(1) == mand_idx.unsqueeze(0)).float().argmax(dim=1)
+                mand_counts = torch.bincount(m_cids, minlength=self.num_concepts)
+                self_mm = torch.zeros((n_m, total_m), device=dev, dtype=torch.bool)
+                for j in range(n_m):
+                    if int(mand_counts[int(m_cids[j].item())].item()) > 1:
+                        self_mm[j, mand_slot_offset + j] = True
+                mand_cands = word_protos[mand_idx].unsqueeze(0).expand(n_m, -1, -1)
+                mand_logits, _ = self.episodic_head.forward_with_memory(
+                    sample_emb=mand_q_emb,
+                    choices_emb=mand_cands,
+                    mem_left=u_mem_l,
+                    mem_right=u_mem_r,
+                    mem_ctx=u_mem_ctx,
+                    query_ctx=CTX_MAND,
+                    mask_fwd=self_mm,
+                    mask_rev=self_mm,
+                )
+                loss_ep_mand = F.cross_entropy(mand_logits, mand_targets)
+
+            loss_episodic = 1.6 * loss_ep_eq + 0.6 * loss_ep_name + 0.5 * loss_ep_mand
+
+        return 2.0 * loss_proto + 0.6 * loss_color + 1.0 * loss_fg + 2.5 * loss_unif + 1.5 * loss_episodic
 
     def forward_tact(
         self,
@@ -683,9 +933,30 @@ class EpisodicMemoryNet(LabModel):
         candidate_indices: torch.Tensor | None = None,
     ) -> TactOutput:
         emb = self.encode_embedding(images)
-        protos = self._effective_prototypes()
-        scale = self.logit_scale.clamp(2.0, 25.0)
-        global_logits = torch.matmul(emb, protos.T) * scale
+        protos = F.normalize(self.concept_prototypes, dim=-1)
+        m_cnt = int(self.episodic_head.mem_count.item())
+
+        if m_cnt > 0 and not self.training:
+            # Unified Contextual Episodic Memory lookup under CTX_NAMING (multi-exemplar + BiN symmetry!)
+            word_protos = F.normalize(self.word_prototypes, dim=-1)
+            word_cands = word_protos.unsqueeze(0).expand(emb.size(0), -1, -1)
+            mem_logits, _ = self.episodic_head.forward_with_memory(
+                sample_emb=emb,
+                choices_emb=word_cands,
+                mem_left=self.episodic_head.mem_left[:m_cnt],
+                mem_right=self.episodic_head.mem_right[:m_cnt],
+                mem_ctx=self.episodic_head.mem_ctx[:m_cnt],
+                query_ctx=CTX_NAMING,
+            )
+            # Blend unified episodic readout with prototype cosine for smooth fallback on non-naming tasks
+            eff_protos = self._effective_prototypes()
+            scale = self.logit_scale.clamp(2.0, 25.0)
+            proto_logits = torch.matmul(emb, eff_protos.T) * scale
+            global_logits = 0.75 * mem_logits + 0.25 * proto_logits
+        else:
+            scale = self.logit_scale.clamp(2.0, 25.0)
+            global_logits = torch.matmul(emb, protos.T) * scale
+
         if candidate_indices is not None:
             mask = torch.zeros(self.num_concepts, device=images.device, dtype=torch.bool)
             mask[candidate_indices] = True
@@ -708,15 +979,69 @@ class EpisodicMemoryNet(LabModel):
     def forward_listener(self, choices: torch.Tensor, query_concept_idx: torch.Tensor) -> ListenerOutput:
         b, n, c, h, w = choices.shape
         c_emb = self.encode_embedding(choices.reshape(b * n, c, h, w)).reshape(b, n, -1)
-        protos = self._effective_prototypes()
-        q_proto = protos[query_concept_idx]
-        scale = self.logit_scale.clamp(2.0, 25.0)
-        choice_logits = torch.einsum("bnd,bd->bn", c_emb, q_proto) * scale
+        protos = F.normalize(self.concept_prototypes, dim=-1)
+        m_cnt = int(self.episodic_head.mem_count.item())
 
-        best_sim = torch.einsum("bnd,bd->bn", c_emb, q_proto).max(dim=-1).values
-        min_dist = 1.0 - best_sim
-        q_radius = self.bubble_radii[query_concept_idx]
-        novelty = min_dist - q_radius + self.global_novelty_threshold
+        if m_cnt > 0 and not self.training:
+            word_protos = F.normalize(self.word_prototypes, dim=-1)
+            # Bidirectional CTX_NAMING lookup:
+            # (1) word -> visual memory -> score choices (smooth retrieval + Tact->Listener BiN!)
+            w_to_c_scores, _ = self.episodic_head.forward_with_memory(
+                sample_emb=word_protos[query_concept_idx],
+                choices_emb=c_emb,
+                mem_left=self.episodic_head.mem_left[:m_cnt],
+                mem_right=self.episodic_head.mem_right[:m_cnt],
+                mem_ctx=self.episodic_head.mem_ctx[:m_cnt],
+                query_ctx=CTX_NAMING,
+            )
+            # (2) each choice image -> word memory -> match queried word (multi-exemplar style matching!)
+            flat_c = c_emb.reshape(b * n, -1)
+            reads, _ = self.episodic_head.retrieve_hops(
+                sample_emb=flat_c,
+                mem_left=self.episodic_head.mem_left[:m_cnt],
+                mem_right=self.episodic_head.mem_right[:m_cnt],
+                mem_ctx=self.episodic_head.mem_ctx[:m_cnt],
+                query_ctx=CTX_NAMING,
+            )
+            q_words = word_protos[query_concept_idx].unsqueeze(1).expand(b, n, -1).reshape(b * n, 1, -1)
+            c_to_w_scores = self.episodic_head.score_choices_from_hops(reads, q_words, query_ctx=CTX_NAMING).reshape(
+                b, n
+            )
+            eff_protos = self._effective_prototypes()
+            scale = self.logit_scale.clamp(2.0, 25.0)
+            proto_scores = torch.einsum("bnd,bd->bn", c_emb, eff_protos[query_concept_idx]) * scale
+            choice_logits = 0.50 * w_to_c_scores + 0.30 * c_to_w_scores + 0.20 * proto_scores
+
+            # Hybrid multi-exemplar + centroid visual novelty for queried concept across the 3 choices
+            v_cnt = int(self.vis_bank_count.item())
+            if v_cnt > 0:
+                v_embs = self.vis_bank[:v_cnt]
+                v_cids = self.vis_bank_cid[:v_cnt]
+                nov_list: list[torch.Tensor] = []
+                for bi in range(b):
+                    qid = int(query_concept_idx[bi].item())
+                    c_dist = 1.0 - torch.einsum("nd,d->n", c_emb[bi], eff_protos[qid])
+                    keep = v_cids == qid
+                    if bool(keep.any()):
+                        q_vis = v_embs[keep]
+                        dists = 1.0 - torch.matmul(c_emb[bi], q_vis.T)
+                        k_nn = min(3, dists.size(1))
+                        knn_d = dists.topk(k_nn, dim=-1, largest=False).values.mean(dim=-1)
+                        best_choice_dist = (0.5 * knn_d + 0.5 * c_dist).min()
+                        nov_list.append(best_choice_dist - self.bubble_radii[qid] + self.global_novelty_threshold)
+                    else:
+                        nov_list.append(c_dist.min() - self.bubble_radii[qid] + self.global_novelty_threshold)
+                novelty = torch.stack(nov_list, dim=0)
+            else:
+                best_sim = torch.einsum("bnd,bd->bn", c_emb, eff_protos[query_concept_idx]).max(dim=-1).values
+                novelty = (1.0 - best_sim) - self.bubble_radii[query_concept_idx] + self.global_novelty_threshold
+        else:
+            q_proto = protos[query_concept_idx]
+            scale = self.logit_scale.clamp(2.0, 25.0)
+            choice_logits = torch.einsum("bnd,bd->bn", c_emb, q_proto) * scale
+            best_sim = torch.einsum("bnd,bd->bn", c_emb, q_proto).max(dim=-1).values
+            novelty = (1.0 - best_sim) - self.bubble_radii[query_concept_idx] + self.global_novelty_threshold
+
         return ListenerOutput(
             choice_logits=choice_logits,
             predicted_choice=choice_logits.argmax(dim=-1),
@@ -726,11 +1051,27 @@ class EpisodicMemoryNet(LabModel):
 
     def forward_mand(self, images: torch.Tensor) -> MandOutput:
         pooled, emb, _ = self._encode_dual_full(images)
-        protos = self._effective_prototypes()
-        scale = self.logit_scale.clamp(2.0, 25.0)
-
+        protos = F.normalize(self.concept_prototypes, dim=-1)
         mand_idx = torch.tensor(self.mand_concept_indices, device=images.device, dtype=torch.long)
-        proto_logits = torch.matmul(emb, protos[mand_idx].T) * scale
+        m_cnt = int(self.episodic_head.mem_count.item())
+
+        if m_cnt > 0 and not self.training:
+            word_protos = F.normalize(self.word_prototypes, dim=-1)
+            mand_cands = word_protos[mand_idx].unsqueeze(0).expand(emb.size(0), -1, -1)
+            mem_logits, _ = self.episodic_head.forward_with_memory(
+                sample_emb=emb,
+                choices_emb=mand_cands,
+                mem_left=self.episodic_head.mem_left[:m_cnt],
+                mem_right=self.episodic_head.mem_right[:m_cnt],
+                mem_ctx=self.episodic_head.mem_ctx[:m_cnt],
+                query_ctx=CTX_MAND,
+            )
+            eff_protos = self._effective_prototypes()
+            scale = self.logit_scale.clamp(2.0, 25.0)
+            proto_logits = 0.70 * mem_logits + 0.30 * (torch.matmul(emb, eff_protos[mand_idx].T) * scale)
+        else:
+            scale = self.logit_scale.clamp(2.0, 25.0)
+            proto_logits = torch.matmul(emb, protos[mand_idx].T) * scale
 
         color_logits_all = self.color_head(pooled)
         color_idx = torch.tensor(self.mand_color_indices, device=images.device, dtype=torch.long)
@@ -770,7 +1111,6 @@ class EpisodicMemoryNet(LabModel):
         cy = (probs * grid_y.unsqueeze(0)).sum(dim=(1, 2))
         pred_center = torch.stack([cx, cy], dim=-1)
 
-        # Saccade the fovea directly onto the tracked moving target to reuse the exact Ventral encoder!
         last_img = frames[:, -1]
         fg_track = (probs / (probs.amax(dim=(1, 2), keepdim=True) + 1e-6)).unsqueeze(1).detach()
         cx_norm = (2.0 * cx - 1.0).detach()
@@ -812,13 +1152,13 @@ class EpisodicMemoryNet(LabModel):
         s_emb = self.encode_embedding(sample)
         c_emb = self.encode_embedding(choices.reshape(b * n, c, h, w)).reshape(b, n, -1)
         m_cnt = int(self.episodic_head.mem_count.item())
-        mem_l = self.episodic_head.mem_left[:m_cnt]
-        mem_r = self.episodic_head.mem_right[:m_cnt]
         choice_logits, trace = self.episodic_head.forward_with_memory(
             sample_emb=s_emb,
             choices_emb=c_emb,
-            mem_left=mem_l,
-            mem_right=mem_r,
+            mem_left=self.episodic_head.mem_left[:m_cnt],
+            mem_right=self.episodic_head.mem_right[:m_cnt],
+            mem_ctx=self.episodic_head.mem_ctx[:m_cnt],
+            query_ctx=CTX_EQUIV,
             return_trace=return_trace,
         )
         novelty = self._bubble_novelty(s_emb)
@@ -840,18 +1180,19 @@ class EpisodicMemoryNet(LabModel):
 
     @torch.no_grad()
     def inspect_relational_hops(self, sample: torch.Tensor, choices: torch.Tensor) -> tuple[MatchingOutput, HopTrace]:
-        """Inspect learned hop-1 & hop-2 attention distributions and routing weights."""
+        """Inspect learned hop-1 & hop-2 attention distributions, routing weights, and C_rel matrix."""
         out, trace = self._forward_episodic_relational(sample, choices, return_trace=True)
         assert trace is not None
         return out, trace
 
     @torch.no_grad()
     def calibrate_novelty(self, train_bundle: TaskTrainBundle, device: torch.device) -> None:
-        """Consolidate episodic memory and calibrated prototype bubbles strictly from raw train RGB (zero masks)."""
+        """Consolidate Unified Contextual Episodic Memory & multi-exemplar Tier 2 boundaries (zero masks)."""
         self.eval()
         by_concept: dict[int, list[torch.Tensor]] = {}
+        word_protos = F.normalize(self.word_prototypes, dim=-1)
 
-        # Discover background bank purely from raw train_bundle RGB to calibrate background-invariant spread
+        # Discover background bank purely from raw train_bundle RGB
         canvases: list[torch.Tensor] = []
         if train_bundle.tracking:
             t_frames = torch.stack([e.frames for e in train_bundle.tracking]).to(device)
@@ -869,125 +1210,169 @@ class EpisodicMemoryNet(LabModel):
             canvases.extend(m_bgs)
         discovery = build_background_bank(canvases, device=device)
 
-        def _collect(images: torch.Tensor, concept_indices: list[int], allow_swap: bool = True) -> None:
+        def _record_vis_views(images: torch.Tensor, concept_indices: list[int], seed_off: int) -> torch.Tensor:
+            """Encode raw + deterministic mask-free swapped views separately for spread calibration & memory."""
             imgs_dev = images.to(device)
-            embs = self.encode_embedding(imgs_dev)
-            for emb, cid in zip(embs, concept_indices):
+            raw_e = self.encode_embedding(imgs_dev)
+            for emb, cid in zip(raw_e, concept_indices):
                 by_concept.setdefault(cid, []).append(emb)
-            # Include one deterministic mask-free swapped view so radii reflect unseen-bg spread
-            if allow_swap and discovery.bg_bank.size(0) > 0:
-                p_fg, has_fg = discover_via_bank_matching(imgs_dev, discovery)
-                if bool(has_fg.any()):
-                    with torch.random.fork_rng(devices=[device] if device.type == "cuda" else []):
-                        torch.manual_seed(12345 + len(concept_indices))
-                        swapped, _, _ = recompose_mask_free(
-                            imgs_dev, p_fg, has_fg, discovery.bg_bank, swap_prob=1.0, allow_hflip=False, max_shift=4
-                        )
-                    s_embs = self.encode_embedding(swapped)
-                    for emb, cid, ok in zip(s_embs, concept_indices, has_fg.tolist()):
-                        if ok:
-                            by_concept.setdefault(cid, []).append(emb)
+            if discovery.bg_bank.size(0) == 0:
+                return raw_e
+            p_fg, has_fg = discover_via_bank_matching(imgs_dev, discovery)
+            if not bool(has_fg.any()):
+                return raw_e
+            with torch.random.fork_rng(devices=[device] if device.type == "cuda" else []):
+                torch.manual_seed(12345 + seed_off)
+                swapped, _, _ = recompose_mask_free(
+                    imgs_dev, p_fg, has_fg, discovery.bg_bank, swap_prob=1.0, allow_hflip=False, max_shift=4
+                )
+            sw_e = self.encode_embedding(swapped)
+            for emb, cid, ok in zip(sw_e, concept_indices, has_fg.tolist()):
+                if ok:
+                    by_concept.setdefault(cid, []).append(emb)
+            blended = F.normalize(0.5 * raw_e + 0.5 * sw_e, dim=-1)
+            return torch.where(has_fg.unsqueeze(-1), blended, raw_e)
+
+        # Unified Contextual Episodic Memory parts (CTX_NAMING + CTX_MAND + CTX_EQUIV)
+        u_l_list: list[torch.Tensor] = []
+        u_r_list: list[torch.Tensor] = []
+        u_lc_list: list[torch.Tensor] = []
+        u_rc_list: list[torch.Tensor] = []
+        u_ctx_list: list[torch.Tensor] = []
 
         if train_bundle.tact:
-            _collect(
-                torch.stack([e.image for e in train_bundle.tact]),
-                [e.concept_index for e in train_bundle.tact],
-            )
+            t_imgs = torch.stack([e.image for e in train_bundle.tact])
+            t_cids = [e.concept_index for e in train_bundle.tact]
+            t_embs = _record_vis_views(t_imgs, t_cids, seed_off=101)
+            t_cid_t = torch.tensor(t_cids, device=device, dtype=torch.long)
+            u_l_list.append(t_embs)
+            u_r_list.append(word_protos[t_cid_t])
+            u_lc_list.append(t_cid_t)
+            u_rc_list.append(t_cid_t)
+            u_ctx_list.append(torch.full((t_embs.size(0),), CTX_NAMING, device=device, dtype=torch.long))
+
         if train_bundle.listener:
-            imgs = torch.stack([e.choices[e.target_index] for e in train_bundle.listener])
-            _collect(imgs, [e.query_concept_index for e in train_bundle.listener])
+            l_imgs = torch.stack([e.choices[e.target_index] for e in train_bundle.listener])
+            l_cids = [e.query_concept_index for e in train_bundle.listener]
+            l_embs = _record_vis_views(l_imgs, l_cids, seed_off=202)
+            l_cid_t = torch.tensor(l_cids, device=device, dtype=torch.long)
+            # Listener stored (word -> image) in CTX_NAMING: symmetry unlocks zero-shot listener->tact!
+            u_l_list.append(word_protos[l_cid_t])
+            u_r_list.append(l_embs)
+            u_lc_list.append(l_cid_t)
+            u_rc_list.append(l_cid_t)
+            u_ctx_list.append(torch.full((l_embs.size(0),), CTX_NAMING, device=device, dtype=torch.long))
+
         if train_bundle.mand:
-            _collect(
-                torch.stack([e.image for e in train_bundle.mand]),
-                [e.concept_index for e in train_bundle.mand],
-            )
+            m_imgs = torch.stack([e.image for e in train_bundle.mand])
+            m_cids = [e.concept_index for e in train_bundle.mand]
+            m_embs = _record_vis_views(m_imgs, m_cids, seed_off=303)
+            m_cid_t = torch.tensor(m_cids, device=device, dtype=torch.long)
+            u_l_list.append(m_embs)
+            u_r_list.append(word_protos[m_cid_t])
+            u_lc_list.append(m_cid_t)
+            u_rc_list.append(m_cid_t)
+            u_ctx_list.append(torch.full((m_embs.size(0),), CTX_MAND, device=device, dtype=torch.long))
+
         if train_bundle.matching:
-            _collect(
-                torch.stack([e.sample for e in train_bundle.matching]),
-                [e.sample_concept_index for e in train_bundle.matching],
-            )
+            ma_imgs = torch.stack([e.sample for e in train_bundle.matching])
+            ma_cids = [e.sample_concept_index for e in train_bundle.matching]
+            _record_vis_views(ma_imgs, ma_cids, seed_off=404)
+
         if train_bundle.tracking:
             frames_t = torch.stack([e.frames for e in train_bundle.tracking]).to(device)
             _, tracked_embs = self._track_center_and_embedding(frames_t)
             for emb, cid in zip(tracked_embs, [e.concept_index for e in train_bundle.tracking]):
                 by_concept.setdefault(cid, []).append(emb)
 
-        # Populate episodic memory bank strictly from raw Mutual + Combinatorial training episodes
-        mem_l_list: list[torch.Tensor] = []
-        mem_r_list: list[torch.Tensor] = []
-        mem_lcid_list: list[int] = []
-        mem_rcid_list: list[int] = []
-
-        for rel_eps in (train_bundle.mutual, train_bundle.combinatorial):
+        # Consolidated CTX_EQUIV slots (1 balanced slot per observed directed pair (u -> v))
+        eq_l_raw: list[torch.Tensor] = []
+        eq_r_raw: list[torch.Tensor] = []
+        eq_lc_raw: list[int] = []
+        eq_rc_raw: list[int] = []
+        for idx_r, rel_eps in enumerate((train_bundle.mutual, train_bundle.combinatorial)):
             if not rel_eps:
                 continue
-            s_imgs = torch.stack([e.sample for e in rel_eps]).to(device)
-            t_imgs = torch.stack([e.choices[e.target_index] for e in rel_eps]).to(device)
+            s_imgs = torch.stack([e.sample for e in rel_eps])
+            t_imgs = torch.stack([e.choices[e.target_index] for e in rel_eps])
             s_cids = [e.sample_concept_index for e in rel_eps]
             t_cids = [e.target_concept_index for e in rel_eps]
-            _collect(s_imgs, s_cids)
-            _collect(t_imgs, t_cids)
+            s_embs = _record_vis_views(s_imgs, s_cids, seed_off=505 + idx_r * 17)
+            t_embs = _record_vis_views(t_imgs, t_cids, seed_off=606 + idx_r * 17)
+            eq_l_raw.append(s_embs)
+            eq_r_raw.append(t_embs)
+            eq_lc_raw.extend(s_cids)
+            eq_rc_raw.extend(t_cids)
 
-            s_embs = self.encode_embedding(s_imgs)
-            t_embs = self.encode_embedding(t_imgs)
-            mem_l_list.append(s_embs)
-            mem_r_list.append(t_embs)
-            mem_lcid_list.extend(s_cids)
-            mem_rcid_list.extend(t_cids)
-
-            # Also include deterministic mask-free background-swapped views in memory consolidation
-            # so episodic keys match unseen Tier 1 backgrounds as crisply as bubble_centers!
-            if discovery.bg_bank.size(0) > 0:
-                sp_fg, sp_ok = discover_via_bank_matching(s_imgs, discovery)
-                tp_fg, tp_ok = discover_via_bank_matching(t_imgs, discovery)
-                with torch.random.fork_rng(devices=[device] if device.type == "cuda" else []):
-                    torch.manual_seed(54321 + len(rel_eps))
-                    s_sw, _, _ = recompose_mask_free(
-                        s_imgs, sp_fg, sp_ok, discovery.bg_bank, swap_prob=1.0, allow_hflip=False, max_shift=2
-                    )
-                    t_sw, _, _ = recompose_mask_free(
-                        t_imgs, tp_fg, tp_ok, discovery.bg_bank, swap_prob=1.0, allow_hflip=False, max_shift=2
-                    )
-                mem_l_list.append(self.encode_embedding(s_sw))
-                mem_r_list.append(self.encode_embedding(t_sw))
-                mem_lcid_list.extend(s_cids)
-                mem_rcid_list.extend(t_cids)
-
-        if mem_l_list:
+        if eq_l_raw:
             con_l, con_r, con_lc, con_rc = self._consolidate_directed_memory(
-                torch.cat(mem_l_list, dim=0),
-                torch.cat(mem_r_list, dim=0),
-                torch.tensor(mem_lcid_list, device=device, dtype=torch.long),
-                torch.tensor(mem_rcid_list, device=device, dtype=torch.long),
+                torch.cat(eq_l_raw, dim=0),
+                torch.cat(eq_r_raw, dim=0),
+                torch.tensor(eq_lc_raw, device=device, dtype=torch.long),
+                torch.tensor(eq_rc_raw, device=device, dtype=torch.long),
             )
+            u_l_list.append(con_l)
+            u_r_list.append(con_r)
+            u_lc_list.append(con_lc)
+            u_rc_list.append(con_rc)
+            u_ctx_list.append(torch.full((con_l.size(0),), CTX_EQUIV, device=device, dtype=torch.long))
+
+        if u_l_list:
             self.episodic_head.set_memory(
-                left_emb=con_l,
-                right_emb=con_r,
-                left_cid=con_lc,
-                right_cid=con_rc,
+                left_emb=torch.cat(u_l_list, dim=0),
+                right_emb=torch.cat(u_r_list, dim=0),
+                left_cid=torch.cat(u_lc_list, dim=0),
+                right_cid=torch.cat(u_rc_list, dim=0),
+                ctx=torch.cat(u_ctx_list, dim=0),
             )
 
+        # Populate multi-exemplar visual bank & calibrate leave-one-out k-NN radii per concept!
         self.proto_active.zero_()
         self.bubble_centers.zero_()
         self.bubble_radii.fill_(0.22)
+        self.vis_bank.zero_()
+        self.vis_bank_cid.fill_(-1)
 
+        vis_vecs_all: list[torch.Tensor] = []
+        vis_cids_all: list[int] = []
         in_dist_values: list[float] = []
+
         for cid, vecs in by_concept.items():
-            stacked = torch.stack(vecs, dim=0)
+            # Keep up to 20 raw + background-swapped exemplars per concept (26 * 20 = 520 <= max_vis_slots)
+            capped = vecs[:20]
+            stacked = torch.stack(capped, dim=0)
             center = F.normalize(stacked.mean(dim=0), dim=-1)
-            dists = 1.0 - torch.matmul(stacked, center)
-            if len(vecs) > 2:
-                radius = float(torch.quantile(dists, 0.90).item()) + 0.05
-            elif len(vecs) == 2:
-                radius = float(dists.mean().item()) + 0.08
-            else:
-                radius = 0.20
-            radius = max(0.08, min(0.32, radius))
             self.proto_active[cid] = True
             self.bubble_centers[cid] = center
-            self.bubble_radii[cid] = radius
-            in_dist_values.extend(dists.cpu().tolist())
+
+            for v in capped:
+                vis_vecs_all.append(v)
+                vis_cids_all.append(cid)
+
+            # Hybrid LOO k-NN + centroid distance calibration (matches Tier 1 unseen-bg spread!)
+            c_dists = 1.0 - torch.matmul(stacked, center)
+            if stacked.size(0) >= 4:
+                p_dists = 1.0 - torch.matmul(stacked, stacked.T)
+                eye = torch.eye(stacked.size(0), device=device, dtype=torch.bool)
+                p_dists = p_dists.masked_fill(eye, 2.0)
+                k_nn = min(3, stacked.size(0) - 1)
+                loo_d = p_dists.topk(k_nn, dim=-1, largest=False).values.mean(dim=-1)
+                hyb_d = 0.5 * loo_d + 0.5 * c_dists
+                radius = float(torch.quantile(hyb_d, 0.92).item()) + 0.09
+                in_dist_values.extend(hyb_d.cpu().tolist())
+            elif stacked.size(0) >= 2:
+                radius = float(torch.quantile(c_dists, 0.92).item()) + 0.09
+                in_dist_values.extend(c_dists.cpu().tolist())
+            else:
+                radius = 0.24
+            self.bubble_radii[cid] = max(0.16, min(0.36, radius))
+
+        v_cnt = min(len(vis_vecs_all), self.vis_bank.size(0))
+        if v_cnt > 0:
+            self.vis_bank[:v_cnt] = F.normalize(torch.stack(vis_vecs_all[:v_cnt], dim=0), dim=-1)
+            self.vis_bank_cid[:v_cnt] = torch.tensor(vis_cids_all[:v_cnt], device=device, dtype=torch.long)
+        self.vis_bank_count.fill_(v_cnt)
 
         if in_dist_values:
             q92 = float(torch.quantile(torch.tensor(in_dist_values), 0.92).item())
-            self.global_novelty_threshold.fill_(max(0.16, min(0.34, q92 + 0.06)))
+            self.global_novelty_threshold.fill_(max(0.18, min(0.36, q92 + 0.08)))

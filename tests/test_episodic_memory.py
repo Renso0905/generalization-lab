@@ -53,13 +53,16 @@ def test_episodic_head_initializes_without_hardcoded_symmetry_or_transitivity() 
     model = build_model("episodic_memory")
     assert isinstance(model, EpisodicMemoryNet)
     head = model.episodic_head
-    # Starts biased FORWARD-ONLY (no hardcoded symmetry)
-    assert float(head.bias_fwd.item()) > float(head.bias_rev.item())
-    # Starts with ZERO Inhibition-of-Return
-    assert float(head.revisit_weight.item()) == 0.0
-    # Starts 1-HOP-DOMINANT (no hardcoded 2-hop transitivity)
-    w1, w2 = head.hop_weights()
-    assert float(w1.item()) > 5.0 * float(w2.item())
+    # Starts biased FORWARD-ONLY across all contexts (no hardcoded symmetry)
+    assert bool((head.bias_fwd > head.bias_rev).all())
+    # Starts with ZERO Inhibition-of-Return across all contexts
+    assert torch.equal(head.revisit_weight, torch.zeros_like(head.revisit_weight))
+    # Starts 1-HOP-DOMINANT across all contexts (no hardcoded 2-hop transitivity)
+    for ctx_id in range(head.ctx_embed.size(0)):
+        w1, w2 = head.hop_weights(ctx_id)
+        assert float(w1.item()) > 5.0 * float(w2.item())
+    # Starts context-blind (|C_rel| < 0.01 everywhere: contextual control must emerge from data!)
+    assert float(head.effective_ctx_compat().abs().max().item()) < 0.01
 
 
 def test_mask_free_episodic_recipe_is_strictly_mask_independent() -> None:
@@ -114,15 +117,20 @@ def test_episodic_memory_full_lab_contract_and_hop_traces() -> None:
         device=torch.device("cpu"),
         seed=13,
     )
-    expected_pairs = len(
+    expected_equiv_pairs = len(
         {(e.sample_concept_index, e.target_concept_index) for e in train_bundle.mutual + train_bundle.combinatorial}
     )
-    assert int(model.episodic_head.mem_count.item()) == expected_pairs
+    expected_total_slots = (
+        len(train_bundle.tact) + len(train_bundle.listener) + len(train_bundle.mand) + expected_equiv_pairs
+    )
+    assert int(model.episodic_head.mem_count.item()) == expected_total_slots
 
-    # Verify hop traces are valid probability distributions
+    # Verify hop traces are valid probability distributions & expose learned C_rel matrices
     comb_ep = suites.tier1_combinatorial[0]
     out, trace = model.inspect_relational_hops(comb_ep.sample.unsqueeze(0), comb_ep.choices.unsqueeze(0))
     assert out.choice_logits.shape == (1, 3)
+    assert len(trace.ctx_compat_hop1) == 3 and all(len(row) == 3 for row in trace.ctx_compat_hop1)
+    assert len(trace.ctx_compat_hop2) == 3 and all(len(row) == 3 for row in trace.ctx_compat_hop2)
     hop1_sum = float((trace.hop1_fwd_attn.sum() + trace.hop1_rev_attn.sum() + trace.hop1_null_attn.sum()).item())
     hop2_sum = float((trace.hop2_fwd_attn.sum() + trace.hop2_rev_attn.sum() + trace.hop2_null_attn.sum()).item())
     assert abs(hop1_sum - 1.0) < 1e-4
