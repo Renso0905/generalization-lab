@@ -55,8 +55,9 @@ def test_episodic_head_initializes_without_hardcoded_symmetry_or_transitivity() 
     head = model.episodic_head
     # Starts biased FORWARD-ONLY across all contexts (no hardcoded symmetry)
     assert bool((head.bias_fwd > head.bias_rev).all())
-    # Starts with ZERO Inhibition-of-Return across all contexts
+    # Starts with ZERO Inhibition-of-Return (working-memory & slot-refractory) across all contexts
     assert torch.equal(head.revisit_weight, torch.zeros_like(head.revisit_weight))
+    assert torch.equal(head.slot_revisit_weight, torch.zeros_like(head.slot_revisit_weight))
     # Starts 1-HOP-DOMINANT across all contexts (no hardcoded 2-hop transitivity)
     for ctx_id in range(head.ctx_embed.size(0)):
         w1, w2 = head.hop_weights(ctx_id)
@@ -137,7 +138,8 @@ def test_episodic_memory_full_lab_contract_and_hop_traces() -> None:
     assert bool(model.subspace_active.item())
     assert int(model.subspace_rank.item()) > 0
     assert int(model.vis_bank_count.item()) > 0
-    assert model.part_bank.shape[1:] == (9, model.part_dim)
+    assert model.part_bank.shape[1:] == (model.num_parts, model.part_dim)
+    assert bool(model.frn_active.any())
 
     # Verify hop traces are valid probability distributions & expose learned C_rel matrices
     comb_ep = suites.tier1_combinatorial[0]
